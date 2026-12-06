@@ -8,23 +8,23 @@
       "selectedAlgorithms": [
         {
           "id": "bayes",
-          "weight": 0.24
+          "weight": 0.2
         },
         {
           "id": "xgboost",
-          "weight": 0.15
+          "weight": 0.19
         },
         {
           "id": "lstm",
-          "weight": 0.5
+          "weight": 0.2
         },
         {
           "id": "condProb",
-          "weight": 0.07
+          "weight": 0.2
         },
         {
           "id": "hot",
-          "weight": 0.04
+          "weight": 0.21
         }
       ],
       "categories": [
@@ -112,7 +112,7 @@
       ],
       "isBuiltin": true,
       "autoWeight": false,
-      "fusionMode": "rank"
+      "fusionMode": "weighted"
     },
     {
       "id": "head",
@@ -122,27 +122,27 @@
       "selectedAlgorithms": [
         {
           "id": "bayes",
-          "weight": 0.27
+          "weight": 0.17
         },
         {
           "id": "condProb",
-          "weight": 0.13
-        },
-        {
-          "id": "rl",
           "weight": 0.19
         },
         {
+          "id": "rl",
+          "weight": 0.14
+        },
+        {
           "id": "ma",
-          "weight": 0.23
+          "weight": 0.17
         },
         {
           "id": "hot",
-          "weight": 0.09
+          "weight": 0.16
         },
         {
           "id": "bandit",
-          "weight": 0.08
+          "weight": 0.17
         }
       ],
       "categories": [
@@ -214,8 +214,8 @@
         ]
       ],
       "isBuiltin": true,
-      "autoWeight": false,
-      "fusionMode": "rank"
+      "autoWeight": true,
+      "fusionMode": "weighted"
     },
     {
       "id": "element",
@@ -225,11 +225,11 @@
       "selectedAlgorithms": [
         {
           "id": "cycle",
-          "weight": 0.12
+          "weight": 0.17
         },
         {
           "id": "markov",
-          "weight": 0.24
+          "weight": 0.18
         },
         {
           "id": "ma",
@@ -241,11 +241,11 @@
         },
         {
           "id": "lstm",
-          "weight": 0.19
+          "weight": 0.17
         },
         {
           "id": "bandit",
-          "weight": 0.14
+          "weight": 0.16
         }
       ],
       "categories": [
@@ -317,8 +317,8 @@
         ]
       ],
       "isBuiltin": true,
-      "autoWeight": false,
-      "fusionMode": "rank"
+      "autoWeight": true,
+      "fusionMode": "weighted"
     },
     {
       "id": "zodiac",
@@ -328,15 +328,15 @@
       "selectedAlgorithms": [
         {
           "id": "genetic",
-          "weight": 0.19
+          "weight": 0.33
         },
         {
           "id": "condProb",
-          "weight": 0.29
+          "weight": 0.35
         },
         {
           "id": "bayes",
-          "weight": 0.36
+          "weight": 0.32
         }
       ],
       "categories": [
@@ -429,8 +429,8 @@
         ]
       ],
       "isBuiltin": true,
-      "autoWeight": false,
-      "fusionMode": "rank"
+      "autoWeight": true,
+      "fusionMode": "weighted"
     },
     {
       "id": "custom_1791188988118",
@@ -440,19 +440,19 @@
       "selectedAlgorithms": [
         {
           "id": "ma",
-          "weight": 0.39
+          "weight": 0.25
         },
         {
           "id": "genetic",
-          "weight": 0.32
+          "weight": 0.25
         },
         {
           "id": "condProb",
-          "weight": 0.04
+          "weight": 0.24
         },
         {
           "id": "rl",
-          "weight": 0.24
+          "weight": 0.27
         }
       ],
       "categories": [
@@ -530,10 +530,10 @@
         ]
       ],
       "isBuiltin": false,
-      "autoWeight": false,
-      "fusionMode": "rank"
+      "autoWeight": true,
+      "fusionMode": "weighted"
     }
   ],
   "finalCount": 30,
-  "updatedAt": "2026-10-24T14:25:12.757Z"
+  "updatedAt": "2026-12-06T15:05:59.859Z"
 }
