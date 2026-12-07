@@ -39,7 +39,7 @@ const DATA_SOURCES = [
 
 // ====================== API 解析 ======================
 
-function parseApiData(json, year) {
+function parseApiData(json, _year) {
   const records = [];
   if (json.status !== '10' || !json.data?.data) return records;
 

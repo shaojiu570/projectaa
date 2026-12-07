@@ -3,8 +3,8 @@
  * 基于 release34 程序逻辑
  */
 
-const { buildTypeMapper } = require('./constants.cjs');
-const { seededRandom, normalize } = require('./utils.cjs');
+const { buildTypeMapper, GENERIC_ALGO_NAMES } = require('./constants.cjs');
+const { seededRandom } = require('./utils.cjs');
 
 /**
  * 全量历史 + 指数衰减计数：覆盖所有开奖记录，但越近的期数权重越高。
@@ -259,108 +259,161 @@ function simulateTypeModel(id, type, data, baseSeed) {
 }
 
 /**
- * 样本外评估：与前端 evaluateAlgorithmsSampleOut 完全一致
- * 对每个类型/算法，逐期滚动（训练只用到评估期之前的数据）统计命中率与平均名次
+ * ============ V2.0 自动调权（与前端 src/engine/weight/autoWeight.ts 完全一致） ============
+ * - Bayesian 后验均值替代频率
+ * - 权重平滑防止剧烈变化
+ * - 仅使用 OOS 结果
+ * - 最小样本量控制
  */
-function evaluateAlgorithmsSampleOut(data, enabledTypes, window = 30) {
-  const result = {};
-  if (!data || data.length < 10) return result;
 
-  enabledTypes.forEach((type, typeIdx) => {
-    const getCat = buildTypeMapper(type);
-    const enabledAlgos = (type.selectedAlgorithms || []).filter(ta =>
-      GENERIC_ALGO_NAMES.includes(ta.id) && (!('enabled' in ta) || ta.enabled !== false)
-    );
-    if (enabledAlgos.length === 0) return;
+const DEFAULT_AUTO_WEIGHT_CONFIG = {
+  enabled: true,
+  minSamples: 20,
+  updateInterval: 5,
+  learningRate: 0.2,
+  smoothingFactor: 0.8,
+  maxWeight: 0.5,
+  minWeight: 0.03,
+};
 
-    const acc = {};
-    enabledAlgos.forEach(ta => { acc[ta.id] = { hits: 0, count: 0, rankSum: 0 }; });
+/** Beta(1,1) prior -> posterior = (hits+1)/(total+2) */
+function bayesianPosteriorMean(hits, total, priorAlpha = 1, priorBeta = 1) {
+  const posteriorAlpha = priorAlpha + hits;
+  const posteriorBeta = priorBeta + (total - hits);
+  return posteriorAlpha / (posteriorAlpha + posteriorBeta);
+}
 
-    const start = Math.max(0, data.length - window);
-    for (let pi = start; pi < data.length; pi++) {
-      const trainData = data.slice(0, pi);
-      if (trainData.length < 5) continue;
-      const testRecord = data[pi];
-      const lastIssue = trainData[trainData.length - 1]?.Issue || trainData[trainData.length - 1]?.issue || '0';
-      const seed = String(lastIssue).split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 0) & 0x7fffffff;
-      const actual = getCat(testRecord);
+/** 权重平滑: new = old*(1-a) + est*a */
+function smoothWeight(oldWeight, estimatedWeight, alpha) {
+  return oldWeight * (1 - alpha) + estimatedWeight * alpha;
+}
 
-      enabledAlgos.forEach((ta, idx) => {
-        const probs = runGenericAlgo(ta.id, type.categories, getCat, trainData, seed + 1000 + typeIdx * 100 + idx * 1000);
-        const sorted = type.categories.map(c => ({ c, p: probs[c] || 0 })).sort((a, b) => b.p - a.p);
-        const rank = sorted.findIndex(x => x.c === actual) + 1;
-        acc[ta.id].count++;
-        acc[ta.id].rankSum += rank > 0 ? rank : type.categories.length;
-        if (rank === 1) acc[ta.id].hits++;
-      });
-    }
+/** OOS 评估单个算法（对齐前端 evaluateAlgorithmOOS，同 seed、Top resultCount 命中） */
+function evaluateAlgorithmOOS(data, type, algoId, lookback = 30) {
+  const getCat = buildTypeMapper(type);
+  const categories = type.categories || [];
 
-    const typeResult = {};
-    enabledAlgos.forEach(ta => {
-      const s = acc[ta.id];
-      typeResult[ta.id] = {
-        algoId: ta.id,
-        hitRate: s.count > 0 ? s.hits / s.count : 0,
-        hitCount: s.hits,
-        totalCount: s.count,
-        avgRank: s.count > 0 ? s.rankSum / s.count : 99,
-      };
-    });
-    result[type.id] = typeResult;
-  });
+  if (!GENERIC_ALGO_NAMES[algoId] || !data || data.length < lookback + 5) {
+    return { hitRate: 0, sampleSize: 0 };
+  }
 
-  return result;
+  // 调权目标 = TopN 范围命中，N 夹紧到 [1, 分类数-1]（与前端 computeTopN 一致）
+  const topN = Math.max(1, Math.min(type.resultCount || 1, Math.max(1, categories.length - 1)));
+
+  let hits = 0;
+  let total = 0;
+
+  for (let i = data.length - lookback; i < data.length; i++) {
+    const trainData = data.slice(0, i);
+    if (trainData.length < 5) continue;
+
+    const lastRec = trainData[trainData.length - 1];
+    const seed = String((lastRec && (lastRec.issue || lastRec.Issue)) || '0')
+      .split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 0) & 0x7fffffff;
+
+    const probs = runGenericAlgo(algoId, categories, getCat, trainData, seed);
+    const sorted = categories
+      .map(c => ({ category: c, probability: probs[c] || 0 }))
+      .sort((a, b) => b.probability - a.probability);
+
+    const predicted = sorted.slice(0, topN).map(s => s.category);
+    const actual = getCat(data[i]);
+    if (predicted.includes(actual)) hits++;
+    total++;
+  }
+
+  return { hitRate: total > 0 ? hits / total : 0, sampleSize: total };
 }
 
 /**
- * 自动调权：与前端 autoTuneWeights 完全一致
- * 仅对 autoWeight=true 的类型生效：命中×3，夹紧 0.05~1，最后再做一次归一化
+ * V2.0 自动调权主函数（返回 { types, result }，与前端 autoTuneWeightsV2 完全一致）
+ * 仅对 enabled && autoWeight 的类型生效。
  */
-function autoTuneWeights(types, data, { print = false } = {}) {
-  if (!data || data.length < 10) return types;
-  const enabledTypes = types.filter(t => t && t.enabled && t.autoWeight);
-  if (enabledTypes.length === 0) return types;
-  const evalResult = evaluateAlgorithmsSampleOut(data, types);
+function autoTuneWeightsV2(types, data, config = {}, opts = {}) {
+  const cfg = Object.assign({}, DEFAULT_AUTO_WEIGHT_CONFIG, config);
+  const print = !!opts.print;
 
-  return types.map(type => {
+  if (!cfg.enabled || !data || data.length < cfg.minSamples) {
+    return {
+      types,
+      result: {
+        updated: false,
+        updates: [],
+        totalSamples: (data || []).length,
+        reason: (!data || data.length < cfg.minSamples)
+          ? `样本不足: ${(data || []).length}/${cfg.minSamples}`
+          : '自动调权已禁用',
+      },
+    };
+  }
+
+  const updates = [];
+
+  const updatedTypes = types.map(type => {
     if (!type || !type.enabled || !type.autoWeight) return type;
-    const stats = evalResult[type.id];
-    if (!stats || Object.keys(stats).length === 0) return type;
 
-    const newAlgos = (type.selectedAlgorithms || []).map(ta => {
-      const st = stats[ta.id];
-      const hitRate = st ? st.hitRate : 0;
-      const weight = hitRate > 0 ? Math.max(0.05, Math.min(1, hitRate * 3)) : 0.05;
+    const enabledAlgos = (type.selectedAlgorithms || []).filter(sa => sa && GENERIC_ALGO_NAMES[sa.id]);
+    if (enabledAlgos.length === 0) return type;
+
+    const evaluations = enabledAlgos.map(sa => {
+      const ev = evaluateAlgorithmOOS(data, type, sa.id, 30);
       return {
-        ...ta,
-        weight: parseFloat(weight.toFixed(2)),
-        hitRate,
-        hitCount: st?.hitCount || 0,
-        totalCount: st?.totalCount || 0,
+        algoId: sa.id,
+        oldWeight: sa.weight,
+        hitRate: ev.hitRate,
+        sampleSize: ev.sampleSize,
+        posteriorMean: bayesianPosteriorMean(Math.round(ev.hitRate * ev.sampleSize), ev.sampleSize),
       };
     });
 
-    const totalW = newAlgos.reduce((s, a) => s + (a.weight || 0), 0);
+    const totalPosterior = evaluations.reduce((s, e) => s + e.posteriorMean, 0) || 1;
+
+    const newAlgos = evaluations.map(e => {
+      const estimatedWeight = e.posteriorMean / totalPosterior;
+      const smoothedWeight = smoothWeight(e.oldWeight, estimatedWeight, cfg.smoothingFactor);
+      const clampedWeight = Math.max(cfg.minWeight, Math.min(cfg.maxWeight, smoothedWeight));
+
+      updates.push({
+        algorithmId: e.algoId,
+        oldWeight: e.oldWeight,
+        newWeight: clampedWeight,
+        posteriorMean: e.posteriorMean,
+        hitRate: e.hitRate,
+        sampleSize: e.sampleSize,
+      });
+
+      return { id: e.algoId, weight: parseFloat(clampedWeight.toFixed(2)) };
+    });
+
+    const totalW = newAlgos.reduce((s, a) => s + a.weight, 0);
     const normalized = totalW > 0
-      ? newAlgos.map(a => ({ ...a, weight: parseFloat(((a.weight || 0) / totalW).toFixed(2)) }))
+      ? newAlgos.map(a => ({ ...a, weight: parseFloat((a.weight / totalW).toFixed(2)) }))
       : newAlgos;
 
     if (print) {
-      console.log(`  ⚖️  [${type.name || type.id}] 自动调权结果：`);
+      console.log(`  ⚖️  [${type.name || type.id}] 自动调权(V2)：`);
       normalized.forEach(a => {
-        const st = stats[a.id];
-        const rate = st ? `命中${st.hitCount}/${st.totalCount}=${(st.hitRate * 100).toFixed(1)}% 平均排名${st.avgRank.toFixed(1)}` : '无样本';
-        console.log(`    · ${String(a.id).padEnd(10)} 权重 ${a.weight.toFixed(2)}  (${rate})`);
+        const e = evaluations.find(x => x.algoId === a.id) || {};
+        const rate = e.hitRate != null ? `${(e.hitRate * 100).toFixed(1)}%` : '-';
+        console.log(`    · ${String(a.id).padEnd(10)} 权重 ${a.weight.toFixed(2)}  (OOS命中 ${rate} 样本${e.sampleSize || 0} 后验${e.posteriorMean != null ? e.posteriorMean.toFixed(3) : '-'})`);
       });
     }
 
     return { ...type, selectedAlgorithms: normalized };
   });
+
+  return {
+    types: updatedTypes,
+    result: { updated: updates.length > 0, updates, totalSamples: data.length },
+  };
 }
 
 module.exports = {
   runGenericAlgo,
   simulateTypeModel,
-  evaluateAlgorithmsSampleOut,
-  autoTuneWeights,
+  DEFAULT_AUTO_WEIGHT_CONFIG,
+  bayesianPosteriorMean,
+  smoothWeight,
+  evaluateAlgorithmOOS,
+  autoTuneWeightsV2,
 };

@@ -255,32 +255,75 @@ function buildTypeMapper(type) {
 // ==================== 外部推送配置覆盖 ====================
 // 由前端「动态预测 → 一键推送」生成的 config.json，定义脚本使用的全部预测类型。
 // 结构: { finalCount, updatedAt, types: [{ id,name,enabled,resultCount,topN,
-//   selectedAlgorithms:[{id,weight}], categories, numberRanges, isBuiltin, autoWeight }] }
+//   selectedAlgorithms:[{id,weight}], categories, numberRanges, isBuiltin, autoWeight,
+//   fusionMode: 'weighted'|'rank' }] }
+
+/** 启动自清洗：丢弃脏类型、对齐 numberRanges、去重算法、夹紧数量 */
+function cleanPushedTypes(rawTypes) {
+  let dropped = 0;
+  const seenIds = new Set();
+  const cleaned = [];
+  for (const t of rawTypes) {
+    if (!t || !Array.isArray(t.categories) || t.categories.length === 0) { dropped++; continue; }
+    const categories = t.categories;
+
+    // numberRanges 与 categories 等长对齐
+    let numberRanges = Array.isArray(t.numberRanges) ? t.numberRanges.slice() : [];
+    while (numberRanges.length < categories.length) numberRanges.push([]);
+    numberRanges = numberRanges.slice(0, categories.length).map(r => (Array.isArray(r) ? r : []));
+
+    // 算法：仅保留已知算法、去重、权重归一为数字
+    const seenAlgo = new Set();
+    const selectedAlgorithms = (t.selectedAlgorithms || [])
+      .filter(sa => sa && typeof sa.id === 'string' && GENERIC_ALGO_NAMES[sa.id] && !seenAlgo.has(sa.id) && (seenAlgo.add(sa.id), true))
+      .map(sa => ({ id: sa.id, weight: typeof sa.weight === 'number' && sa.weight >= 0 ? sa.weight : 0.1 }));
+
+    let id = t.id || 'type_' + Math.random().toString(36).slice(2);
+    if (seenIds.has(id)) id = id + '_' + Math.random().toString(36).slice(2, 6);
+    seenIds.add(id);
+
+    const rc = Math.max(1, Math.min(Number(t.resultCount) || 5, categories.length));
+    cleaned.push({
+      id,
+      name: t.name || t.id || '未命名',
+      enabled: t.enabled !== false,
+      resultCount: rc,
+      topN: Math.max(1, Math.min(Number(t.topN) || rc, categories.length)),
+      selectedAlgorithms,
+      categories,
+      numberRanges,
+      isBuiltin: !!t.isBuiltin,
+      autoWeight: !!t.autoWeight,
+      fusionMode: t.fusionMode === 'rank' ? 'rank' : 'weighted',
+    });
+  }
+  return { cleaned, dropped };
+}
+
 let PUSHED_CONFIG = null;
 try {
   PUSHED_CONFIG = require('./config.json');
-} catch (e) {
+} catch {
   PUSHED_CONFIG = null;
 }
 
-const EFFECTIVE_TYPES = (PUSHED_CONFIG && Array.isArray(PUSHED_CONFIG.types) && PUSHED_CONFIG.types.length > 0)
+const RAW_TYPES = (PUSHED_CONFIG && Array.isArray(PUSHED_CONFIG.types) && PUSHED_CONFIG.types.length > 0)
   ? PUSHED_CONFIG.types
-    .filter(t => t && t.categories && Array.isArray(t.categories))
-    .map(t => ({
-      id: t.id || 'type_' + Math.random().toString(36).slice(2),
-      name: t.name || t.id || '未命名',
-      enabled: t.enabled !== false,
-      resultCount: Math.max(1, t.resultCount || 5),
-      topN: Math.max(1, t.topN || t.resultCount || 5),
-      selectedAlgorithms: (t.selectedAlgorithms || []).filter(sa => sa && sa.id),
-      categories: t.categories,
-      numberRanges: t.numberRanges || t.categories.map(() => []),
-      isBuiltin: !!t.isBuiltin,
-      autoWeight: !!t.autoWeight,
-    }))
-  : defaultTypes();
+  : null;
 
-const FINAL_COUNT = (PUSHED_CONFIG && PUSHED_CONFIG.finalCount) || 10;
+let EFFECTIVE_TYPES;
+if (RAW_TYPES) {
+  const { cleaned, dropped } = cleanPushedTypes(RAW_TYPES);
+  if (dropped > 0) {
+    console.warn(`⚠️  config.json 自清洗：丢弃 ${dropped} 个缺失/空 categories 的类型`);
+  }
+  EFFECTIVE_TYPES = cleaned.length > 0 ? cleaned : defaultTypes();
+} else {
+  EFFECTIVE_TYPES = defaultTypes();
+}
+
+const _rawFinal = (PUSHED_CONFIG && typeof PUSHED_CONFIG.finalCount === 'number') ? PUSHED_CONFIG.finalCount : 10;
+const FINAL_COUNT = Math.max(1, Math.min(49, Math.floor(_rawFinal) || 10));
 
 module.exports = {
   ZODIACS,

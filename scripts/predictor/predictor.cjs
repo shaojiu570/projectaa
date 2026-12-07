@@ -4,8 +4,7 @@
  *  - 算法、权重融合公式一致
  *  - seed 偏移公式一致
  *  - 类型 resultCount / finalCount 夹紧函数一致
- *  - 新增 autoWeight 自动调权（evaluateAlgorithmsSampleOut + autoTuneWeights）
- *  - 新增 typeHits 自评排名（与前端 typeHits 同名）
+ *  - 新增 autoWeight 自动调权（autoTuneWeightsV2，与前端 V2 完全一致）
  *  - 输出结构新增 typeResults 字段（前端同源名）
  */
 
@@ -16,13 +15,11 @@ const {
   getYearZodiacMapping,
   getLunarZodiacYear,
   YEAR_ELEMENTS,
-  ZODIACS,
-  LICHUN_DATES,
+  GENERIC_ALGO_NAMES,
 } = require('./constants.cjs');
 const {
   runGenericAlgo,
-  autoTuneWeights,
-  evaluateAlgorithmsSampleOut,
+  autoTuneWeightsV2,
 } = require('./models.cjs');
 
 /* =====================================================
@@ -55,21 +52,39 @@ function fuseModelsRaw(type, data, baseSeed, typeIdx, seedOffset = 0) {
   const ranges = type.categories || [];
   const getCat = buildTypeMapper(type);
   const enabledAlgos = (type.selectedAlgorithms || []).filter(sa =>
-    sa && sa.id && typeof (sa.weight ?? 1) === 'number' && (sa.weight ?? 0) > 0
+    sa && sa.id && GENERIC_ALGO_NAMES[sa.id]
   );
   if (enabledAlgos.length === 0) return null;
 
-  const weights = enabledAlgos.map(sa => sa.weight || 0);
+  const weights = enabledAlgos.map(sa => (typeof sa.weight === 'number' ? sa.weight : 0.1));
   const totalWeight = weights.reduce((s, w) => s + w, 0);
   if (totalWeight <= 0) return null;
 
   const fused = {};
   ranges.forEach(r => { fused[r] = 0; });
 
+  const fusionMode = type.fusionMode === 'rank' ? 'rank' : 'weighted';
+
   enabledAlgos.forEach((sa, i) => {
     const probs = runGenericAlgo(sa.id, ranges, getCat, data, baseSeed + seedOffset + i * 1000);
     const w = weights[i] / totalWeight;
-    ranges.forEach(r => { fused[r] += (probs[r] || 0) * w; });
+    if (fusionMode === 'rank') {
+      // 排名融合（Borda）：rank_c = 1 + 概率严格更大的类别数；
+      // 分数 = (C - rank)/(C - 1)，再加权求和后归一化（与前端逐行一致）
+      const C = ranges.length;
+      const denom = C > 1 ? C - 1 : 1;
+      ranges.forEach(r => {
+        const pc = probs[r] || 0;
+        let rank = 1;
+        for (let k = 0; k < C; k++) {
+          const other = ranges[k];
+          if (other !== r && (probs[other] || 0) > pc) rank++;
+        }
+        fused[r] += ((C - rank) / denom) * w;
+      });
+    } else {
+      ranges.forEach(r => { fused[r] += (probs[r] || 0) * w; });
+    }
   });
 
   const total = Object.values(fused).reduce((s, v) => s + v, 0) || 1;
@@ -85,7 +100,7 @@ function estimateTargetDate(data) {
   if (!data || data.length === 0) return new Date();
   const last = data[data.length - 1];
   const d = new Date(last.Date || last.date || Date.now());
-  d.setDate(d.getDate() + 2);
+  d.setDate(d.getDate() + 1);
   return d;
 }
 
@@ -120,7 +135,6 @@ function getPredictionRanges(type, targetDate) {
  *     typeResults: [{ typeId, typeName, resultCount, numberRanges,
  *                     categories: [{category, probability}],
  *                     predictions: [{category,index,probability}] }],
- *     typeHits:     [{ typeId, actualCategory, algorithmResults: [{algoId, rank}] }],
  *     finalNumbers: [{ number, probability }],
  *     finalCount,
  *     baseSeed,
@@ -156,7 +170,9 @@ function runPrediction(data, finalCount, types, options = {}) {
   // 1) 类型/数量默认值 + 夹紧
   const inTypes = Array.isArray(types) && types.length > 0 ? types : EFFECTIVE_TYPES;
   const inCount = clampFinalCount(typeof finalCount === 'number' ? finalCount : FINAL_COUNT);
-  const effTypes = useAutoWeight ? autoTuneWeights(inTypes, normData, { print }) : inTypes;
+  const effTypes = useAutoWeight
+    ? autoTuneWeightsV2(inTypes, normData, {}, print ? { print: true } : {}).types
+    : inTypes;
   const enabledTypes = (effTypes || []).filter(t => t && t.enabled !== false);
 
   // 2) 基准 seed（与前端相同：lastIssue 字符串逐字符 × 31 + charCode，再 & 0x7fffffff）
@@ -167,7 +183,6 @@ function runPrediction(data, finalCount, types, options = {}) {
   const targetDate = estimateTargetDate(normData);
 
   const typeResults = [];
-  const typeHits = [];
   const fused49 = new Array(49).fill(0);
   const typeWeight = enabledTypes.length > 0 ? 1 / enabledTypes.length : 0;
 
@@ -194,31 +209,6 @@ function runPrediction(data, finalCount, types, options = {}) {
       predictions: topResults, // 脚本兼容字段
     });
 
-    // 自评 typeHits：用倒数第二期训练，对倒数第一期做"该类型实际分类是什么 + 每个算法排第几名"
-    try {
-      if (normData.length >= 2) {
-        const getCat = buildTypeMapper(type);
-        const lastRecord = normData[normData.length - 1];
-        const trainForEval = normData.slice(0, -1);
-        const actual = getCat(lastRecord);
-        const algosForEval = (type.selectedAlgorithms || []).filter(sa => sa && sa.id);
-        const algorithmResults = algosForEval.map((sa, i) => {
-          const probs = runGenericAlgo(
-            sa.id, ranges, getCat, trainForEval,
-            baseSeed + 1000 + typeIdx * 100 + i * 1000,
-          );
-          const rank = ranges
-            .map(c => ({ c, p: probs[c] || 0 }))
-            .sort((a, b) => b.p - a.p)
-            .findIndex(x => x.c === actual) + 1;
-          return { algoId: sa.id, rank: rank || ranges.length };
-        });
-        typeHits.push({ typeId: type.id, actualCategory: actual, algorithmResults });
-      }
-    } catch (e) {
-      // 自评失败不影响主流程
-    }
-
     // fused49：只有 Top resultCount 的类别按概率累加到对应号码段
     topResults.forEach(cp => {
       const nums = effectiveRanges[cp.index >= 0 ? cp.index : ranges.indexOf(cp.category)] || [];
@@ -241,7 +231,6 @@ function runPrediction(data, finalCount, types, options = {}) {
   return {
     // 与前端同源命名
     typeResults,
-    typeHits,
     finalNumbers,
     finalCount: finalNumbers.length,
     baseSeed,
@@ -262,8 +251,7 @@ function runPrediction(data, finalCount, types, options = {}) {
 module.exports = {
   runPrediction,
   fuseModels: fuseModelsRaw,
-  evaluateAlgorithmsSampleOut,
-  autoTuneWeights,
+  autoTuneWeightsV2,
   clampResultCount,
   clampFinalCount,
   estimateTargetDate,

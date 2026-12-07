@@ -244,7 +244,6 @@ async function sendNotifications(body) {
       })),
       finalNumbers: d.finalNumbers || [],
       finalCount: (d.finalNumbers || []).length,
-      typeHits: d.typeHits || body.typeHits || pred?.typeHits,
       baseSeed: d._baseSeed || body._baseSeed,
     };
     data = globalThis.__NOTIFIER_DATA__ || buildFallbackData(d);
@@ -278,13 +277,13 @@ function buildFallbackData(d) {
 }
 
 /* ============================================================
- * 格式化推送消息（升级为与最新脚本设计一致，含 typeHits / autoWeight / 数据范围）
+ * 格式化推送消息（升级为与最新脚本设计一致，含 autoWeight / 数据范围）
  * ============================================================ */
 
 /**
  * 格式化预测结果为推送消息（Markdown）
  * @param {object} pred - predictor.cjs runPrediction 返回的结果
- *   兼容字段：pred.typeResults / pred.types / pred.finalNumbers / pred.typeHits / pred.baseSeed / pred.targetDate
+ *   兼容字段：pred.typeResults / pred.types / pred.finalNumbers / pred.baseSeed / pred.targetDate
  * @param {Array} data - 开奖记录（至少要有最近 N 期做「最近5期」展示）
  */
 function formatMessage(pred, data) {
@@ -370,19 +369,6 @@ function formatMessage(pred, data) {
       const issueShort = String(r.issue || r.Issue || '').slice(-3) || '?';
       const special = r.special ?? r.Special;
       lines.push(`> ${issueShort}期 ${special} ${zodiac} ${color} ${element}`);
-    });
-  }
-
-  // —— 最近一期 typeHits 自评（新增：每个类型 Top1 是否命中 / Top3 算法数量）
-  if (pred.typeHits && pred.typeHits.length > 0) {
-    lines.push('');
-    lines.push('📝 最近一期算法自评（样本外）');
-    pred.typeHits.forEach(th => {
-      const name = (typesList.find(t => t.id === th.typeId) || {}).name || th.typeId;
-      const ar = th.algorithmResults || [];
-      const top1Hit = ar.length > 0 && ar[0] && ar[0].rank === 1;
-      const top3N = ar.filter(r => r.rank && r.rank <= 3).length;
-      lines.push(`> · ${name}：实际 ${th.actualCategory}　Top1${top1Hit ? '✅' : '❌'}　Top3算法 ${top3N}/${ar.length}`);
     });
   }
 

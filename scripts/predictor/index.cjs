@@ -185,17 +185,6 @@ async function main() {
     console.log(`\n${COLOR.DIM}命中生肖：${rankedZodiac.map(([z, c]) => `${z}×${c}`).join('  ')}${COLOR.RST}`);
   }
 
-  // ========== typeHits 自评打印（最后一期已开奖情况） ==========
-  if (result.typeHits && result.typeHits.length > 0) {
-    console.log(`\n${COLOR.DIM}📝 最近一期自评（仅供参考，不代表下期）：${COLOR.RST}`);
-    result.typeHits.forEach(th => {
-      const name = (result.typeResults.find(t => t.typeId === th.typeId) || {}).typeName || th.typeId;
-      const hit1 = th.algorithmResults && th.algorithmResults[0] && th.algorithmResults[0].rank === 1;
-      const top3Count = (th.algorithmResults || []).filter(r => r.rank && r.rank <= 3).length;
-      console.log(`  · ${name.padEnd(12)} 实际分类=${String(th.actualCategory).padEnd(6)}  Top1命中=${hit1 ? '✅' : '❌'}  Top3算法数=${top3Count}/${th.algorithmResults.length}`);
-    });
-  }
-
   // ========== 保存预测记录（与前端 DynamicPredictionRecord schema 一致） ==========
   const predictionRecord = {
     id: 'script_' + nextIssue + '_' + Date.now(),
@@ -211,7 +200,6 @@ async function main() {
       })),
     })),
     finalNumbers: result.finalNumbers.map(n => ({ number: n.number, probability: n.probability })),
-    typeHits: result.typeHits,
     _source: 'auto-script',
     _baseSeed: result.baseSeed,
   };
