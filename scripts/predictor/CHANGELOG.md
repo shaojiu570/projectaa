@@ -24,6 +24,15 @@ config.json (types: 任意 号码/生肖/头/尾/五行/自定义 )
 
 ## 历史变更摘要
 
+### [2026-12-16] 主码/辅码分层（新增）+ 精简无关功能，脚本侧移除算法自评
+- **新增「主码/辅码分层」（仅前端人工查看）**：`DynamicPrediction.tsx` 新增 `computeSlotTiers()`，以「排名槽位」为统计单位，遍历已开奖记录累计各槽位特码命中；
+  - 先剔除冷槽（`hitCount=0` 且样本 ≥ 30），剩余**保持融合概率顺序**收录 25 个 → 前 10 主码 + 后 15 辅码；护栏：样本 < 30 期 / 基础码数 < 25 / 无命中时不分层
+  - 推荐卡片新增「主码/辅码分层」开关；预测记录写入分层快照 `slotTiers`（用当期之前历史统计），记录弹窗重启后仍可查看，并**保留原推荐码完整码组**
+  - 该功能不写入 `config.json`、不影响脚本推送
+- **前端移除**：「特码在推荐号码中的位置分布（前/中/后三段）」、「期际命中率趋势图」（同时移除 recharts 依赖引用与 `TREND_COLORS`）、**V1 经典穷举回测**（按钮 + 弹窗 + `runExhaustiveBacktest` 相关状态/记录，`lottery_backtest_history` 不再使用），保留 V2 Walk-Forward 回测（「回测验证」）
+- **脚本侧移除算法自评（`typeHits`）**：`predictor.cjs` 不再计算/返回 `typeHits`，`index.cjs` 去除终端自评打印与记录字段，`notifier.cjs` 推送模板去掉「最近一期算法自评」段（此改动同 302c1be，本条补充归档；返回字段统一为 `typeResults / finalNumbers / finalCount / baseSeed / targetDate`）
+- 文档 `SYSTEM_RECORD.md` 同步：删除已移除功能条目，新增 4.6「主码/辅码分层」，回测章节仅保留 V2，记录落盘对照表更新
+
 ### [2026-10-23] 对齐「范围命中」：排名融合 + 调权 TopN 夹紧 + 回测置信区间
 - **新增排名融合（`fusionMode: 'rank'`）**：`predictor.cjs fuseModelsRaw` 与前端 `runPrediction` 同步支持 Borda 式排名融合（`rank_c = 1 + 概率严格更大的类别数`，分数 `(C-rank)/(C-1)` 再加权归一化）；`constants.cjs cleanPushedTypes` 透传并夹紧 `fusionMode`（非法值回落 `weighted`）；一致性自检新增场景 4 覆盖
 - **自动调权目标夹紧**：`models.cjs evaluateAlgorithmOOS` 的 TopN 夹紧到 `[1, 分类数-1]`（与前端 `computeTopN` 一致），避免 resultCount ≥ 分类数时命中率恒为 1、权重无法区分算法优劣

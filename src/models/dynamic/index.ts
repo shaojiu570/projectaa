@@ -3,7 +3,7 @@ import { seededRandom } from '../../utils/helpers';
 import { getElement, YEAR_ELEMENTS } from '../../constants/element';
 import { getTailNumber } from '../../constants/size';
 import { getLunarZodiacYear, getYearZodiacMapping, getZodiacByNumber } from '../../utils/lunarCalendar';
-import { AlgorithmConfig, PredictionTypeConfig, DynamicPredictionRecord } from './types';
+import { AlgorithmConfig, PredictionTypeConfig } from './types';
 
 export interface BuiltinTypeMeta {
   id: string; name: string;
@@ -366,20 +366,20 @@ export const ALGO_FACTORIES: Record<string, AlgoFactory> = {
 };
 
 export const PREDEFINED_ALGOS: AlgorithmConfig[] = [
-  { id: 'hot', name: '热度', enabled: true, weight: 1 },
-  { id: 'cold', name: '遗漏', enabled: true, weight: 1 },
-  { id: 'cycle', name: '周期', enabled: true, weight: 1 },
-  { id: 'markov', name: '马尔科夫', enabled: true, weight: 1 },
-  { id: 'ma', name: '移动平均', enabled: true, weight: 1 },
-  { id: 'condProb', name: '条件概率', enabled: true, weight: 1 },
-  { id: 'bayes', name: '贝叶斯', enabled: true, weight: 1 },
-  { id: 'apriori', name: 'Apriori', enabled: true, weight: 1 },
-  { id: 'rf', name: '随机森林', enabled: true, weight: 1 },
-  { id: 'xgboost', name: 'XGBoost', enabled: true, weight: 1 },
-  { id: 'lstm', name: 'LSTM', enabled: true, weight: 1 },
-  { id: 'genetic', name: '遗传算法', enabled: true, weight: 1 },
-  { id: 'rl', name: '强化学习', enabled: true, weight: 1 },
-  { id: 'bandit', name: '多臂老虎机', enabled: true, weight: 1 },
+  { id: 'hot', name: '热度', enabled: true, weight: 0.1 },
+  { id: 'cold', name: '遗漏', enabled: true, weight: 0.1 },
+  { id: 'cycle', name: '周期', enabled: true, weight: 0.1 },
+  { id: 'markov', name: '马尔科夫', enabled: true, weight: 0.1 },
+  { id: 'ma', name: '移动平均', enabled: true, weight: 0.1 },
+  { id: 'condProb', name: '条件概率', enabled: true, weight: 0.1 },
+  { id: 'bayes', name: '贝叶斯', enabled: true, weight: 0.1 },
+  { id: 'apriori', name: 'Apriori', enabled: true, weight: 0.1 },
+  { id: 'rf', name: '随机森林', enabled: true, weight: 0.1 },
+  { id: 'xgboost', name: 'XGBoost', enabled: true, weight: 0.1 },
+  { id: 'lstm', name: 'LSTM', enabled: true, weight: 0.1 },
+  { id: 'genetic', name: '遗传算法', enabled: true, weight: 0.1 },
+  { id: 'rl', name: '强化学习', enabled: true, weight: 0.1 },
+  { id: 'bandit', name: '多臂老虎机', enabled: true, weight: 0.1 },
 ];
 
 export function getTypeMapper(type: PredictionTypeConfig): (d: DrawRecord) => string {
@@ -398,72 +398,7 @@ export function getTypeMapper(type: PredictionTypeConfig): (d: DrawRecord) => st
 
 function getAlgoWeight(type: PredictionTypeConfig, algoId: string, _globalAlgos: AlgorithmConfig[]): number {
   const ta = type.selectedAlgorithms.find(x => x.id === algoId);
-  const base = ta?.weight ?? 0.1;
-  if (ta?.hitRate != null && ta.hitRate > 0) return base * (1 + Math.min(ta.hitRate * 0.5, 0.2));
-  return base;
-}
-
-export interface AlgoEvalStats {
-  algoId: string;
-  hitRate: number;
-  hitCount: number;
-  totalCount: number;
-  avgRank: number;
-}
-
-/** 样本外评估：对每个类型/算法，逐期滚动（训练只用到评估期之前的数据）统计命中率与平均名次 */
-export function evaluateAlgorithmsSampleOut(
-  data: DrawRecord[],
-  globalAlgos: AlgorithmConfig[],
-  enabledTypes: PredictionTypeConfig[],
-  window = 30,
-): Record<string, Record<string, AlgoEvalStats>> {
-  const result: Record<string, Record<string, AlgoEvalStats>> = {};
-  if (data.length < 10) return result;
-
-  enabledTypes.forEach(type => {
-    const getCat = getTypeMapper(type);
-    const enabledAlgos = type.selectedAlgorithms.filter(ta => globalAlgos.some(ga => ga.id === ta.id && ga.enabled));
-    if (enabledAlgos.length === 0) return;
-
-    const acc: Record<string, { hits: number; count: number; rankSum: number }> = {};
-    enabledAlgos.forEach(ta => acc[ta.id] = { hits: 0, count: 0, rankSum: 0 });
-
-    const start = Math.max(0, data.length - window);
-    for (let pi = start; pi < data.length; pi++) {
-      const trainData = data.slice(0, pi);
-      if (trainData.length < 5) continue;
-      const testRecord = data[pi];
-      const lastIssue = trainData[trainData.length - 1]?.issue || '0';
-      const seed = lastIssue.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 0) & 0x7fffffff;
-      const actual = getCat(testRecord);
-
-      enabledAlgos.forEach((ta, idx) => {
-        const factory = ALGO_FACTORIES[ta.id];
-        if (!factory) return;
-        const probs = factory(type.categories, getCat)(trainData, seed + idx * 1000);
-        const sorted = type.categories.map(c => ({ c, p: probs[c] || 0 })).sort((a, b) => b.p - a.p);
-        const rank = sorted.findIndex(x => x.c === actual) + 1;
-        acc[ta.id].count++;
-        acc[ta.id].rankSum += rank > 0 ? rank : type.categories.length;
-        if (rank === 1) acc[ta.id].hits++;
-      });
-    }
-
-    result[type.id] = Object.fromEntries(
-      enabledAlgos.map(ta => {
-        const s = acc[ta.id];
-        return [ta.id, {
-          algoId: ta.id,
-          hitRate: s.count > 0 ? s.hits / s.count : 0,
-          hitCount: s.hits,
-          totalCount: s.count,
-          avgRank: s.count > 0 ? s.rankSum / s.count : 99,
-        }];
-      }),
-    );
-  });
-  return result;
+  return ta?.weight ?? 0.1;
 }
 
 export function runPrediction(
@@ -481,7 +416,7 @@ export function runPrediction(
   const fused49 = new Array(49).fill(0);
   const targetDate = estimateTargetDate(data);
 
-  enabledTypes.forEach(type => {
+  enabledTypes.forEach((type, typeIdx) => {
     const getCat = getTypeMapper(type);
     const ranges = getPredictionRanges(type, targetDate);
     const enabledAlgos = type.selectedAlgorithms.filter(ta => globalAlgos.some(ga => ga.id === ta.id && ga.enabled));
@@ -494,6 +429,7 @@ export function runPrediction(
     const fused: Record<string, number> = {};
     type.categories.forEach(c => fused[c] = 0);
     const algoRanks: { algoId: string; rank: number }[] = [];
+    const fusionMode: 'weighted' | 'rank' = type.fusionMode === 'rank' ? 'rank' : 'weighted';
 
     // 样本外自评：训练只用当期之前的数据，验证对应当期实际（不用于本期预测权重）
     const evalTrain = data.slice(0, -1);
@@ -502,20 +438,38 @@ export function runPrediction(
       const factory = ALGO_FACTORIES[ta.id];
       if (!factory) return;
       const fn = factory(type.categories, getCat);
-      const probs = fn(data, seed);
+      const algoSeed = seed + 1000 + typeIdx * 100 + idx * 1000;
+      const probs = fn(data, algoSeed);
       const w = weights[idx] / totalWeight;
 
       // 样本外：用最后一期之前的数据重新训练评估
       const lastSeed = evalTrain.length > 0
         ? (evalTrain[evalTrain.length - 1].issue || '0').split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 0) & 0x7fffffff
         : seed;
-      const evalProbs = fn(evalTrain.length > 0 ? evalTrain : data, lastSeed);
+      const evalProbs = fn(evalTrain.length > 0 ? evalTrain : data, lastSeed + 1000 + typeIdx * 100 + idx * 1000);
       const evalSorted = type.categories.map(c => ({ c, p: evalProbs[c] || 0 })).sort((a, b) => b.p - a.p);
       const actualSpecial = data.length > 0 ? getCat(data[data.length - 1]) : '';
       const rank = evalSorted.findIndex(x => x.c === actualSpecial) + 1;
       algoRanks.push({ algoId: ta.id, rank: rank > 0 ? rank : 99 });
 
-      type.categories.forEach(c => { fused[c] += (probs[c] || 0) * w; });
+      if (fusionMode === 'rank') {
+        // 排名融合（Borda）：rank_c = 1 + 概率严格更大的类别数；
+        // 分数 = (C - rank) / (C - 1)，再加权求和后归一化。
+        // 与属于哪套算法实现无关，排序并列时得分相同，前端/脚本结果完全一致。
+        const C = type.categories.length;
+        const denom = C > 1 ? C - 1 : 1;
+        type.categories.forEach(c => {
+          const pc = probs[c] || 0;
+          let r = 1;
+          for (let k = 0; k < C; k++) {
+            const other = type.categories[k];
+            if (other !== c && (probs[other] || 0) > pc) r++;
+          }
+          fused[c] += ((C - r) / denom) * w;
+        });
+      } else {
+        type.categories.forEach(c => { fused[c] += (probs[c] || 0) * w; });
+      }
     });
 
     const sum = Object.values(fused).reduce((a, b) => a + b, 0) || 1;
@@ -546,31 +500,4 @@ export function runPrediction(
     .sort((a, b) => b.probability - a.probability);
 
   return { typeResults: typeResultsList, typeHits: typeHitsList, finalNumbers };
-}
-
-export function autoTuneWeights(
-  types: PredictionTypeConfig[],
-  _records: DynamicPredictionRecord[],
-  data: DrawRecord[],
-): PredictionTypeConfig[] {
-  if (data.length < 10) return types;
-  const globalAlgos: AlgorithmConfig[] = PREDEFINED_ALGOS.map(a => ({ ...a }));
-  const evalResult = evaluateAlgorithmsSampleOut(data, globalAlgos, types.filter(t => t.enabled));
-  return types.map(type => {
-    if (!type.autoWeight) return type;
-    const stats = evalResult[type.id];
-    if (!stats || Object.keys(stats).length === 0) return type;
-
-    const newAlgos = type.selectedAlgorithms.map(ta => {
-      const st = stats[ta.id];
-      const hitRate = st ? st.hitRate : 0;
-      const weight = hitRate > 0 ? Math.max(0.05, Math.min(1, hitRate * 3)) : 0.05;
-      return { ...ta, weight: parseFloat(weight.toFixed(2)), hitRate, hitCount: st?.hitCount || 0, totalCount: st?.totalCount || 0 };
-    });
-
-    const totalW = newAlgos.reduce((s, a) => s + a.weight, 0);
-    const normalized = totalW > 0 ? newAlgos.map(a => ({ ...a, weight: parseFloat((a.weight / totalW).toFixed(2)) })) : newAlgos;
-
-    return { ...type, selectedAlgorithms: normalized };
-  });
 }

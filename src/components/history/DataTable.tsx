@@ -23,7 +23,7 @@ interface DataTableProps {
   handleBatchDelete: () => void;
 }
 
-const getParity = (n: number) => (n % 2 === 1 ? '奇' : '偶');
+const getParity = (n: number) => (n % 2 === 1 ? '单' : '双');
 const getSize = (n: number) => (n >= 25 ? '大' : '小');
 
 export default function DataTable({
@@ -132,7 +132,7 @@ export default function DataTable({
                           </span>
                           <span className="text-gray-500 ml-2">五行:</span>
                           <span className="text-gray-700">{element}</span>
-                          <span className="text-gray-500 ml-2">奇偶:</span>
+                          <span className="text-gray-500 ml-2">单双:</span>
                           <span className="text-gray-700">{getParity(d.special)}</span>
                           <span className="text-gray-500 ml-2">大小:</span>
                           <span className="text-gray-700">{getSize(d.special)}</span>
@@ -221,7 +221,7 @@ export default function DataTable({
                           <span className="text-gray-700">{element}</span>
                         </div>
                         <div className="flex items-center gap-2">
-                          <span className="text-gray-500">奇偶:</span>
+                          <span className="text-gray-500">单双:</span>
                           <span className="text-gray-700">{getParity(d.special)}</span>
                         </div>
                         <div className="flex items-center gap-2">

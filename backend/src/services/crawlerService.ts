@@ -1,12 +1,11 @@
 import puppeteer, { Browser, Page } from 'puppeteer';
 import * as cheerio from 'cheerio';
-import { LotteryRecord, CrawlerTask, CrawlerRequest, ApiResponse } from '../types/lottery';
+import { LotteryRecord, CrawlerTask } from '../types/lottery';
 import { RetryService } from '../utils/retry';
 import { dbService } from './dbService';
 import { configService } from './configService';
 import { getZodiacByNumber } from '../utils/lunarCalendar';
 import { v4 as uuidv4 } from 'uuid';
-import moment from 'moment';
 
 export class CrawlerService {
   private browser: Browser | null = null;
@@ -18,7 +17,6 @@ export class CrawlerService {
 
   private async initBrowser(): Promise<void> {
     try {
-      const timeout = configService.get('crawler.timeout', 30000);
       this.browser = await puppeteer.launch({
         headless: "new",
         args: [
@@ -38,7 +36,7 @@ export class CrawlerService {
         if (this.browser) {
           try {
             await this.browser.close();
-          } catch (e) {}
+          } catch {}
           await this.initBrowser();
         }
       }, 30 * 60 * 1000); // 30分钟重启一次
@@ -188,7 +186,7 @@ export class CrawlerService {
               return records;
             }
           }
-        } catch (error) {
+        } catch {
           // 忽略单个 URL 失败，继续尝试下一个
         }
       }

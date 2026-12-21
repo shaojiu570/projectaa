@@ -9,7 +9,7 @@
 
 import { DrawRecord } from '../../data/types';
 import { PredictionTypeConfig } from '../../models/dynamic/types';
-import { ALGO_FACTORIES, getTypeMapper } from '../../models/dynamic';
+import { ALGO_FACTORIES, getTypeMapper, computeTopN } from '../../models/dynamic';
 
 export interface AutoWeightConfig {
   enabled: boolean;
@@ -90,6 +90,10 @@ export function evaluateAlgorithmOOS(
     return { hitRate: 0, sampleSize: 0 };
   }
 
+  // 调权目标 = TopN 范围命中（N 与展示/发送一致，夹紧到 [1, 分类数-1]，
+  // 避免 resultCount >= 分类数 时命中率恒为 1 导致权重无法区分优劣）
+  const topN = computeTopN(type);
+
   let hits = 0;
   let total = 0;
 
@@ -106,7 +110,7 @@ export function evaluateAlgorithmOOS(
       .map(c => ({ category: c, probability: probs[c] || 0 }))
       .sort((a, b) => b.probability - a.probability);
 
-    const predicted = sorted.slice(0, type.resultCount).map(s => s.category);
+    const predicted = sorted.slice(0, topN).map(s => s.category);
     const actual = getCat(data[i]);
 
     if (predicted.includes(actual)) {

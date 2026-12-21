@@ -73,7 +73,8 @@ export function getZodiacByNumber(date: Date, number: number): string {
 }
 
 export function isZodiacNumber(date: Date, zodiac: string, number: number): boolean {
-  const mapping = getYearZodiacMapping(date.getFullYear());
+  const lunarYear = getLunarZodiacYear(date);
+  const mapping = getYearZodiacMapping(lunarYear);
   const zodiacNumbers = mapping[zodiac];
   return zodiacNumbers?.includes(number) ?? false;
 }

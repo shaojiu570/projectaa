@@ -61,7 +61,7 @@ async function fetchWithRetry(url: string, maxRetries = 3, backoffFactor = 0.5):
       } else {
         return null;
       }
-    } catch (error) {
+    } catch {
       if (attempt === maxRetries - 1) {
         return null;
       }
@@ -107,7 +107,7 @@ async function fetchFromApi(source: typeof DATA_SOURCES[0], year: number): Promi
 
   const records: LotteryRecord[] = [];
   let page = 1;
-  const maxPages = 10;
+  const maxPages = 20;
 
   while (page <= maxPages) {
     const url = `${source.apiUrl}?page=${page}&pageSize=${source.pageSize}`;
@@ -155,57 +155,62 @@ async function fetchFromApi(source: typeof DATA_SOURCES[0], year: number): Promi
   return records.length > 0 ? records : null;
 }
 
-export async function fetchYearData(year: number, sourceIndex = 0): Promise<string | null> {
-  if (sourceIndex >= DATA_SOURCES.length) return null;
-
-  const source = DATA_SOURCES[sourceIndex];
-
-  // API 数据源
-  if (source.type === 'api') {
-    const records = await fetchFromApi(source, year);
-    if (records && records.length > 0) {
-      // 将 API 数据转换为 HTML 格式供 extractDataFromYear 解析
-      return JSON.stringify(records);
-    }
-    return fetchYearData(year, sourceIndex + 1);
-  }
-
-  // HTML 数据源
+async function fetchHtmlFromSource(
+  source: typeof DATA_SOURCES[number],
+  year: number,
+): Promise<string | null> {
+  if (source.type === 'api' || !('baseUrl' in source)) return null;
   const urls = source.yearUrls(year).map(u => source.baseUrl + u);
-
   for (const url of urls) {
     const response = await fetchWithRetry(url);
     if (response) {
       const text = await response.text();
-      if (source.validation(text)) {
-        return text;
-      }
-    }
-    await sleep(1000);
-  }
-
-  // 当前源失败，尝试下一个源
-  return fetchYearData(year, sourceIndex + 1);
-}
-
-export async function fetchYearDataFromSource(year: number, baseUrl: string): Promise<string | null> {
-  const urls = [
-    `${baseUrl}${year}/`,
-    `${baseUrl}?year=${year}`,
-    `${baseUrl}index_${year}.html`,
-    `${baseUrl}history/${year}.html`,
-    `${baseUrl}${year}.html`,
-  ];
-
-  for (const url of urls) {
-    const response = await fetchWithRetry(url);
-    if (response) {
-      const text = await response.text();
-      if (text.length > 1000) return text;
+      if (source.validation(text)) return text;
     }
     await sleep(1000);
   }
   return null;
+}
+
+function recordKey(r: LotteryRecord): string {
+  return `${r.Date}|${r.Issue}|${r.Special}`;
+}
+
+function mergeRecords(base: LotteryRecord[], extra: LotteryRecord[]): LotteryRecord[] {
+  const seen = new Set(base.map(recordKey));
+  const merged = [...base];
+  for (const r of extra) {
+    const k = recordKey(r);
+    if (!seen.has(k)) {
+      seen.add(k);
+      merged.push(r);
+    }
+  }
+  return merged;
+}
+
+/** 该年数据：先旧 HTML 源（全部尝试并合并），再用 kj1868 API 补充缺失记录 */
+export async function fetchYearRecords(year: number): Promise<LotteryRecord[]> {
+  let htmlRecords: LotteryRecord[] = [];
+
+  for (const source of DATA_SOURCES) {
+    if (source.type === 'api') continue;
+    const html = await fetchHtmlFromSource(source, year);
+    if (html) {
+      const extracted = extractDataFromYear(html, year);
+      if (extracted && extracted.length > 0) {
+        htmlRecords = mergeRecords(htmlRecords, extracted);
+      }
+    }
+  }
+
+  const apiSource = DATA_SOURCES.find(s => s.type === 'api');
+  let apiRecords: LotteryRecord[] = [];
+  if (apiSource && apiSource.type === 'api') {
+    apiRecords = (await fetchFromApi(apiSource, year)) || [];
+  }
+
+  return mergeRecords(htmlRecords, apiRecords);
 }
 
 export function extractDataFromYear(html: string, year: number): LotteryRecord[] | null {
@@ -274,7 +279,7 @@ export function extractDataFromYear(html: string, year: number): LotteryRecord[]
     /六合彩开奖记录.*?(\d{4})年(\d{1,2})月(\d{1,2})日.*?第(\d+)期/,
     /第\d+期.*?(\d{4})年(\d{1,2})月(\d{1,2})日/,
     /(\d{4})-(\d{1,2})-(\d{1,2}).*?第(\d+)期/,
-    /(\d{4})\/(\d{1,2})\/(\d{1,2}).*?(\d+)[期期\/]/,
+    /(\d{4})\/(\d{1,2})\/(\d{1,2}).*?(\d+)[期期/]/,
   ];
   const dates: string[] = [];
   const issues: string[] = [];
@@ -351,19 +356,16 @@ export async function updateLotteryDataIncremental(
 ): Promise<boolean> {
   const today = new Date();
   const latestLocal = getLatestDateFromStorage();
-  let allNewData: LotteryRecord[] = [];
+  const allNewData: LotteryRecord[] = [];
 
   if (latestLocal) {
     const startYear = latestLocal.getFullYear();
     for (let year = startYear; year <= today.getFullYear(); year++) {
       if (onProgress) onProgress(0, 100, year);
-      const html = await fetchYearData(year);
-      if (html) {
-        const yearData = extractDataFromYear(html, year);
-        if (yearData) {
-          const filtered = yearData.filter(r => new Date(r.Date) > latestLocal);
-          allNewData.push(...filtered);
-        }
+      const yearData = await fetchYearRecords(year);
+      if (yearData) {
+        const filtered = yearData.filter(r => new Date(r.Date) > latestLocal);
+        allNewData.push(...filtered);
       }
       await sleep(1000);
     }
@@ -372,11 +374,8 @@ export async function updateLotteryDataIncremental(
     const startYear = 2020;
     for (let year = startYear; year <= today.getFullYear(); year++) {
       if (onProgress) onProgress(0, 150, year);
-      const html = await fetchYearData(year);
-      if (html) {
-        const yearData = extractDataFromYear(html, year);
-        if (yearData) allNewData.push(...yearData);
-      }
+      const yearData = await fetchYearRecords(year);
+      if (yearData) allNewData.push(...yearData);
       await sleep(2000 + Math.random() * 3000);
     }
     if (onProgress) onProgress(100, 150, today.getFullYear());

@@ -49,7 +49,7 @@ function Dashboard({ data }: Props) {
     // Parity and size
     let oddCount = 0, bigCount = 0;
     recent.forEach(d => {
-      if (getParity(d.special) === '奇') oddCount++;
+      if (getParity(d.special) === '单') oddCount++;
       if (getSize(d.special) === '大') bigCount++;
     });
 
@@ -67,7 +67,7 @@ function Dashboard({ data }: Props) {
       .sort((a, b) => b.gap - a.gap).slice(0, 10);
 
     return { last, recent, freq, recentFreq, hotNumbers, coldNumbers, zodiacFreq, colorFreq, oddCount, bigCount, topMissing };
-  }, [data]);
+  }, [data, getColor, getZodiacByDateAndNumber]);
 
   const zodiacData = ZODIACS.map(z => ({ name: z, value: stats.zodiacFreq[z] || 0 }));
   const colorData = [
@@ -96,9 +96,9 @@ function Dashboard({ data }: Props) {
         />
         <StatCard
           icon={<TrendingUp className="w-5 h-5" />}
-          label="近30期奇偶比"
+          label="近30期单双比"
           value={`${stats.oddCount}:${30 - stats.oddCount}`}
-          sub={`奇数占比 ${((stats.oddCount / 30) * 100).toFixed(1)}%`}
+          sub={`单数占比 ${((stats.oddCount / 30) * 100).toFixed(1)}%`}
           color="purple"
         />
         <StatCard
@@ -126,7 +126,7 @@ function Dashboard({ data }: Props) {
           <span>生肖: <b>{getZodiac(stats.last?.special || 1)}</b></span>
           <span>波色: <b>{getColor(stats.last?.special || 1)}</b></span>
           <span>五行: <b>{getElement(stats.last?.special || 1, new Date(stats.last?.date || '').getFullYear())}</b></span>
-          <span>奇偶: <b>{getParity(stats.last?.special || 1)}</b></span>
+          <span>单双: <b>{getParity(stats.last?.special || 1)}</b></span>
           <span>大小: <b>{getSize(stats.last?.special || 1)}</b></span>
         </div>
       </div>

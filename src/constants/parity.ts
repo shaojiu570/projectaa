@@ -1,3 +1,3 @@
 export function getParity(num: number): string {
-  return num % 2 === 1 ? '奇' : '偶';
+  return num % 2 === 1 ? '单' : '双';
 }

@@ -1,6 +1,7 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
+const https = require('https');
 const isDev = process.env.NODE_ENV === 'development';
 
 let backendProcess = null;
@@ -142,10 +143,8 @@ function startBackend() {
       }
       
       // 爬取函数 - 参考Python实现
+      // eslint-disable-next-line no-unused-vars -- 预留给手动触发爬取使用
       async function crawlLotteryData(baseUrl, year) {
-        const https = require('https');
-        const http = require('http');
-        
         const USER_AGENTS = [
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
@@ -252,10 +251,6 @@ function startBackend() {
       function parseLotteryHtml(html, targetYear) {
         const records = [];
         
-        // 查找所有ball类元素（开奖号码）
-        const ballRegex = /class=["']?[^"']*ball[^"']*["']?/gi;
-        const ballMatches = html.match(ballRegex) || [];
-        
         // 提取所有数字
         const numbers = [];
         const numRegex = /\b([1-9]|[1-3][0-9]|4[0-9])\b/g;
@@ -312,7 +307,7 @@ function startBackend() {
       }
       
       // 生成日期
-      function generateDate(year, index, total) {
+      function generateDate(year, index, _total) {
         const startMonth = 1;
         const monthLengths = [31,28,31,30,31,30,31,31,30,31,30,31];
         let remaining = index;
@@ -504,21 +499,21 @@ function startBackend() {
   }
 
   // 通用事件处理
-  backendProcess.stdout && backendProcess.stdout.on('data', (data) => {
+  backendProcess.stdout?.on('data', (data) => {
     const output = data.toString().trim();
     console.log(`Backend STDOUT: ${output}`);
   });
 
-  backendProcess.stderr && backendProcess.stderr.on('data', (data) => {
+  backendProcess.stderr?.on('data', (data) => {
     const output = data.toString().trim();
     console.error(`Backend STDERR: ${output}`);
   });
 
-  backendProcess.on && backendProcess.on('error', (error) => {
+  backendProcess.on?.('error', (error) => {
     console.error(`Backend error: ${error.message}`);
   });
 
-  backendProcess.on && backendProcess.on('close', (code) => {
+  backendProcess.on?.('close', (code) => {
     console.log(`Backend process exited with code: ${code}`);
   });
 }

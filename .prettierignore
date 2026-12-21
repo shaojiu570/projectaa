@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-electron
+release34
+coverage
+backend/dist
+data
+package-lock.json
+*.md

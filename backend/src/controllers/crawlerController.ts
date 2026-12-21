@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { CrawlerService } from '../services/crawlerService';
-import { ApiResponse, LotteryRecord, CrawlerTask } from '../types/lottery';
+import { ApiResponse } from '../types/lottery';
 
 interface CrawlerRequest {
   source: string;

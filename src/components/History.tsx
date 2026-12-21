@@ -32,7 +32,7 @@ export default function History() {
     if (filterZodiac) result = result.filter(d => getZodiacByDateAndNumber(d.date, d.special) === filterZodiac);
     if (filterColor) result = result.filter(d => getColor(d.special) === filterColor);
     return result;
-  }, [data, search, filterZodiac, filterColor, getZodiac, getColor, getZodiacByDateAndNumber]);
+  }, [data, search, filterZodiac, filterColor, getColor, getZodiacByDateAndNumber]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const pageData = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);

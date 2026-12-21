@@ -1,12 +1,13 @@
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { useData } from '../stores/DataContext';
 import { useModelLibrary } from '../stores/ModelLibraryContext';
-import { runPrediction, BUILTIN_TYPES, autoTuneWeights, computeTopN, zodiacOfRecord, elementOfRecord } from '../models/dynamic';
-import { runExhaustiveBacktest, TypeBacktestResult } from '../engine/backtest';
+import { runPrediction, BUILTIN_TYPES, computeTopN, zodiacOfRecord, elementOfRecord, PREDEFINED_ALGOS } from '../models/dynamic';
+import { autoTuneWeightsV2 } from '../engine/weight';
 import { DrawRecord } from '../data/types';
-import { PredictionTypeConfig, DynamicPredictionRecord } from '../models/dynamic/types';
+import { PredictionTypeConfig, DynamicPredictionRecord, FusionMode, SlotTiersSnapshot } from '../models/dynamic/types';
 import { calculateNextIssue, calculateNextDate } from '../utils/nextIssueCalculator';
 import { saveToStorage, loadFromStorage, clearStorage } from '../utils/storage';
+import { createArrayMemo } from '../utils/memoize';
 import NumberBall from './NumberBall';
 import BacktestV2Panel from './backtest/BacktestV2Panel';
 import {
@@ -16,40 +17,105 @@ import {
 
 const RECORDS_KEY = 'lottery_dynamic_records';
 const TYPES_KEY = 'lottery_dynamic_types';
-const BT_HISTORY_KEY = 'lottery_backtest_history';
-const MAX_BT_RECORDS = 50;
+const FINAL_COUNT_KEY = 'lottery_dynamic_final_count';
 const API_BASE = 'http://localhost:3001';
 const DEFAULT_SCRIPT_REPO_PATH = 'D:\\ailiuhecai\\lottery-system';
 
-interface BacktestRecord {
-  id: string;
-  timestamp: string;
-  typeId: string;
-  typeName: string;
-  topN: number;
-  lookback: number;
-  blindTotal: number;
-  candidateCount: number;
-  selectedCount: number;
-  searchHits: number;
-  searchTotal: number;
-  bestHitRate: number;
-  bestWeights: { id: string; weight: number }[];
-  blindHits: number;
+// 主码/辅码分层参数（混合口径：先按历史命中剔除冷槽，再按融合概率顺序切 10/15）
+const TIER_PRIMARY = 10;     // 主码数量
+const TIER_SECONDARY = 15;   // 辅码数量
+const TIER_MIN_DRAWN = 30;   // 启用分层所需的最小已开奖样本期数
+
+// 预测 / 自动调权结果缓存（同一份数据 + 同一份配置不重复计算）
+const memoRunPrediction = createArrayMemo(runPrediction);
+const memoAutoTuneWeightsV2 = createArrayMemo(
+  (data: DrawRecord[], types: PredictionTypeConfig[]) => autoTuneWeightsV2(types, data),
+);
+
+type SlotTierResult = {
+  enabled: boolean;
+  primarySlots: number[];
+  secondarySlots: number[];
+  removedSlots: number[];
+  drawn: number;
+  totalHits: number;
+  coveragePrimary: number;
+  coverageSecondary: number;
+  reason: string;
+};
+
+/**
+ * 按历史排名槽位统计「主码/辅码」分层（仅用于人工查看）。
+ * 混合口径：先用历史命中识别并剔除冷槽（0 命中且样本充足），剩余按融合概率顺序切
+ * 前 TIER_PRIMARY 个为主码、其后 TIER_SECONDARY 个为辅码。
+ */
+function computeSlotTiers(
+  records: DynamicPredictionRecord[],
+  specialByIssue: Map<string, number>,
+  baseCount: number,
+): SlotTierResult {
+  const hitCount = new Array(baseCount).fill(0); // 每个槽位的特码命中次数
+  const sample = new Array(baseCount).fill(0);    // 每个槽位的可用样本数（该位确实被推荐过的期数）
+  let drawn = 0;
+  let totalHits = 0;
+  records.forEach(r => {
+    const special = specialByIssue.get(r.issue);
+    if (special == null || !r.finalNumbers || r.finalNumbers.length === 0) return;
+    drawn++;
+    const len = Math.min(r.finalNumbers.length, baseCount);
+    for (let i = 0; i < len; i++) sample[i]++;
+    const pos = r.finalNumbers.findIndex(p => p.number === special);
+    if (pos >= 0 && pos < baseCount) { hitCount[pos]++; totalHits++; }
+  });
+
+  const need = TIER_PRIMARY + TIER_SECONDARY;
+  const enabled = drawn >= TIER_MIN_DRAWN && baseCount >= need && totalHits > 0;
+  if (!enabled) {
+    return {
+      enabled: false, primarySlots: [], secondarySlots: [], removedSlots: [],
+      drawn, totalHits, coveragePrimary: 0, coverageSecondary: 0,
+      reason: drawn < TIER_MIN_DRAWN
+        ? `已开奖样本 ${drawn} 期 < ${TIER_MIN_DRAWN}，暂不分层`
+        : baseCount < need ? `推荐码数（${baseCount}）不足 ${need}，无法分层` : '暂无可分层数据',
+    };
+  }
+
+  // 按融合概率顺序扫描，跳过冷槽，收集满 need 个
+  const removedSlots: number[] = [];
+  const kept: number[] = [];
+  for (let r = 0; r < baseCount && kept.length < need; r++) {
+    if (hitCount[r] === 0 && sample[r] >= TIER_MIN_DRAWN) { removedSlots.push(r); continue; }
+    kept.push(r);
+  }
+  const primarySlots = kept.slice(0, TIER_PRIMARY);
+  const secondarySlots = kept.slice(TIER_PRIMARY, need);
+  const pHits = primarySlots.reduce((s, r) => s + hitCount[r], 0);
+  const sHits = secondarySlots.reduce((s, r) => s + hitCount[r], 0);
+  return {
+    enabled: true, primarySlots, secondarySlots, removedSlots, drawn, totalHits,
+    coveragePrimary: totalHits > 0 ? pHits / totalHits : 0,
+    coverageSecondary: totalHits > 0 ? sHits / totalHits : 0,
+    reason: `主码 ${primarySlots.length} + 辅码 ${secondarySlots.length}`
+      + (removedSlots.length > 0 ? `，剔除 ${removedSlots.length} 个冷槽` : ''),
+  };
 }
 
-const ALGO_NAMES: Record<string, string> = {
+export const ALGO_NAMES: Record<string, string> = {
   hot: '热度', cold: '遗漏', cycle: '周期', markov: '马尔科夫',
   ma: '移动平均', condProb: '条件概率', bayes: '贝叶斯', apriori: 'Apriori',
   rf: '随机森林', xgboost: 'XGBoost', lstm: 'LSTM',
-  genetic: '遗传算法', rl: '强化学习', bandit: '老虎机',
+  genetic: '遗传算法', rl: '强化学习', bandit: '多臂老虎机',
+};
+
+const DEFAULT_TYPE_RESULT_COUNTS: Record<string, number> = {
+  number: 30, tail: 8, head: 4, element: 4, zodiac: 9,
 };
 
 function buildDefaultTypes(): PredictionTypeConfig[] {
   return BUILTIN_TYPES.map(b => ({
     id: b.id, name: b.name, enabled: true,
-    resultCount: b.resultCountPresets[1],
-    selectedAlgorithms: ['hot', 'cold', 'cycle', 'markov'].map(id => ({ id, weight: 0.25 })),
+    resultCount: DEFAULT_TYPE_RESULT_COUNTS[b.id] ?? b.resultCountPresets[1],
+    selectedAlgorithms: PREDEFINED_ALGOS.map(a => ({ id: a.id, weight: 0.1 })),
     categories: b.categories, numberRanges: b.numberRanges, isBuiltin: true, autoWeight: false,
   }));
 }
@@ -221,11 +287,12 @@ interface TypeCardProps {
   onAlgoToggle: (id: string) => void;
   onAlgoWeight: (id: string, w: number) => void;
   onToggleAutoWeight: () => void;
+  onFuseMode: (m: FusionMode) => void;
   onDelete: () => void;
   onEditRange: () => void;
 }
 
-function TypeCard({ type, onToggle, onResultCount, onAlgoToggle, onAlgoWeight, onToggleAutoWeight, onDelete, onEditRange }: TypeCardProps) {
+function TypeCard({ type, onToggle, onResultCount, onAlgoToggle, onAlgoWeight, onToggleAutoWeight, onFuseMode, onDelete, onEditRange }: TypeCardProps) {
   const { algorithms } = useModelLibrary();
   const [expanded, setExpanded] = useState(false);
   const bm = BUILTIN_TYPES.find(b => b.id === type.id);
@@ -272,6 +339,20 @@ function TypeCard({ type, onToggle, onResultCount, onAlgoToggle, onAlgoWeight, o
                 }}
                 className="w-14 px-1.5 py-0.5 text-xs rounded-xl border border-gray-200 text-center text-gray-700 focus:border-indigo-300 focus:ring-1 focus:ring-indigo-200 outline-none"
               />
+            </div>
+
+            <div className="flex items-center gap-1 mb-2 flex-wrap">
+              <span className="text-xs text-gray-400 mr-1">融合方式:</span>
+              <button onClick={() => onFuseMode('weighted')}
+                title="按各算法给出的概率加权平均（默认）"
+                className={`px-2 py-0.5 text-xs rounded-xl border transition-colors ${type.fusionMode !== 'rank' ? 'bg-indigo-100 border-indigo-300 text-indigo-700 font-medium' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}`}>
+                概率融合
+              </button>
+              <button onClick={() => onFuseMode('rank')}
+                title="只看每个算法的排名做 Borda 打分，对「只选意思意思」的算法更稳健"
+                className={`px-2 py-0.5 text-xs rounded-xl border transition-colors ${type.fusionMode === 'rank' ? 'bg-indigo-100 border-indigo-300 text-indigo-700 font-medium' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}`}>
+                排名融合
+              </button>
             </div>
 
             <div className="space-y-0.5">
@@ -323,7 +404,18 @@ export default function DynamicPrediction() {
   const [types, setTypes] = useState<PredictionTypeConfig[]>(() => {
     try { const s = localStorage.getItem(TYPES_KEY); return s ? JSON.parse(s) : buildDefaultTypes(); } catch { return buildDefaultTypes(); }
   });
-  const [finalCount, setFinalCount] = useState(10);
+  const [finalCount, setFinalCount] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(FINAL_COUNT_KEY);
+      if (!raw) return 10;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) && n >= 1 && n <= 49 ? n : 10;
+    } catch { return 10; }
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem(FINAL_COUNT_KEY, String(finalCount)); } catch {}
+  }, [finalCount]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<{
     typeResults: { typeName: string; categories: { category: string; probability: number }[] }[];
@@ -333,6 +425,7 @@ export default function DynamicPrediction() {
     try { return loadFromStorage<DynamicPredictionRecord[]>(RECORDS_KEY) || []; } catch { return []; }
   });
   const [showRecords, setShowRecords] = useState(false);
+  const [showPrune, setShowPrune] = useState(false);
   const [showCustom, setShowCustom] = useState(false);
   const [editingRange, setEditingRange] = useState<PredictionTypeConfig | null>(null);
   const [scriptRepoPath, setScriptRepoPath] = useState<string>(() => localStorage.getItem('script_repo_path') || DEFAULT_SCRIPT_REPO_PATH);
@@ -348,17 +441,23 @@ export default function DynamicPrediction() {
   // ==================== 一键推送（各类型/自定义类型 → 自动发送脚本） ====================
   const buildPushConfig = useCallback(() => {
     const enabled = types.filter(t => t.enabled);
+    // 与前端 runPrediction 的算法过滤保持一致（selectedAlgorithms ∩ 全局启用），
+    // 否则脚本会用到被全局停用的算法，导致推送后本地与脚本预测结果不一致。
+    const globalEnabled = new Set(algorithms.filter(a => a.enabled).map(a => a.id));
     return {
       types: enabled.map(t => ({
         id: t.id, name: t.name, resultCount: t.resultCount, topN: computeTopN(t),
-        selectedAlgorithms: t.selectedAlgorithms.map(sa => ({ id: sa.id, weight: sa.weight })),
+        selectedAlgorithms: t.selectedAlgorithms
+          .filter(sa => globalEnabled.has(sa.id))
+          .map(sa => ({ id: sa.id, weight: sa.weight })),
         categories: t.categories, numberRanges: t.numberRanges,
         isBuiltin: t.isBuiltin, autoWeight: t.autoWeight,
+        fusionMode: t.fusionMode === 'rank' ? 'rank' : 'weighted',
       })),
       finalCount,
       updatedAt: new Date().toISOString(),
     };
-  }, [types, finalCount]);
+  }, [types, finalCount, algorithms]);
 
   const handlePushConfig = useCallback(async () => {
     setPushMessage(null);
@@ -436,6 +535,21 @@ export default function DynamicPrediction() {
     return { total, drawn, hits, rate: drawn > 0 ? hits / drawn : 0 };
   }, [records, data]);
 
+  // ==================== 主码/辅码分层（按历史排名槽位统计，仅用于人工查看） ====================
+  const slotTiers = useMemo(() => {
+    const specialByIssue = new Map(data.map(d => [d.issue, d.special]));
+    return computeSlotTiers(records, specialByIssue, Math.min(finalCount, 49));
+  }, [records, data, finalCount]);
+
+  // 将分层掩码套用到当前预测结果的排名上，得到主码 / 辅码号码
+  const tierNumbers = useMemo(() => {
+    const base = result ? result.finalNumbers.slice(0, Math.min(finalCount, 49)) : [];
+    return {
+      primary: slotTiers.primarySlots.map(i => base[i]).filter(Boolean),
+      secondary: slotTiers.secondarySlots.map(i => base[i]).filter(Boolean),
+    };
+  }, [result, slotTiers, finalCount]);
+
   const getTypeVerdict = useCallback((tr: { typeId: string; typeName: string; categories: { category: string; probability: number }[] }, r: DynamicPredictionRecord): { actual: string; hit: boolean } | null => {
     const rec = data.find(d => d.issue === r.issue);
     if (!rec) return null;
@@ -453,21 +567,38 @@ export default function DynamicPrediction() {
     try {
       const last = data[data.length - 1];
       const seed = last ? last.issue.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 0) & 0x7fffffff : 42;
-      const { typeResults, finalNumbers, typeHits } = runPrediction(data, seed, algorithms, et);
+      const predKey = JSON.stringify(et) + '|' + JSON.stringify(algorithms);
+      const { typeResults, finalNumbers, typeHits } = memoRunPrediction(data, predKey, seed, algorithms, et);
       const issue = calculateNextIssue(last);
       const date = calculateNextDate(last?.date || '');
       setResult({ typeResults, finalNumbers, issue, date });
+      // 主码/辅码分层快照：用「当期之前」的历史记录统计，避免用未来数据反推
+      const baseCount = Math.min(finalCount, 49);
+      const tiers = computeSlotTiers(records, new Map(data.map(d => [d.issue, d.special])), baseCount);
+      const baseNums = finalNumbers.slice(0, finalCount);
+      const slotTiersSnapshot: SlotTiersSnapshot = {
+        enabled: tiers.enabled,
+        primary: tiers.primarySlots.map(i => baseNums[i]?.number).filter((n): n is number => n != null),
+        secondary: tiers.secondarySlots.map(i => baseNums[i]?.number).filter((n): n is number => n != null),
+        removedSlots: tiers.removedSlots,
+        coveragePrimary: tiers.coveragePrimary,
+        coverageSecondary: tiers.coverageSecondary,
+        drawn: tiers.drawn,
+        totalHits: tiers.totalHits,
+        reason: tiers.reason,
+      };
       const newRecord: DynamicPredictionRecord = {
         id: Date.now().toString(), timestamp: new Date().toISOString(), issue, date,
         typeResults: typeResults.map(tr => ({ typeId: tr.typeId, typeName: tr.typeName, categories: tr.categories })),
         finalNumbers: finalNumbers.slice(0, finalCount),
         typeHits,
+        slotTiers: slotTiersSnapshot,
       };
       const updatedRecords = [newRecord, ...records];
       persistRecords(updatedRecords);
-      // 每累积 5 次预测自动调权
+      // 每累积 5 次预测自动调权（V2：Bayesian 后验 + 平滑，仅 OOS）
       if (updatedRecords.length % 5 === 0) {
-        const tuned = autoTuneWeights(types, updatedRecords, data);
+        const { types: tuned } = memoAutoTuneWeightsV2(data, JSON.stringify(types), types);
         persistTypes(tuned);
       }
     } catch (e) { console.error(e); }
@@ -475,7 +606,7 @@ export default function DynamicPrediction() {
   }, [data, types, algorithms, records, finalCount]);
 
   const doAutoTune = () => {
-    const tuned = autoTuneWeights(types, records, data);
+    const { types: tuned } = memoAutoTuneWeightsV2(data, JSON.stringify(types), types);
     persistTypes(tuned);
   };
 
@@ -489,68 +620,9 @@ export default function DynamicPrediction() {
     [records],
   );
 
-  // ==================== 回测（权重寻优 + 样本外盲测 → 一键应用到模型） ====================
-  const [showBacktest, setShowBacktest] = useState(false);
   const [showBacktestV2, setShowBacktestV2] = useState(false);
-  const [btLookback, setBtLookback] = useState(20);
-  const [btBlindN, setBtBlindN] = useState(10);
-  const [btRunning, setBtRunning] = useState(false);
-  const [btResults, setBtResults] = useState<TypeBacktestResult[]>([]);
-  const [btError, setBtError] = useState('');
-  const [btAppliedIds, setBtAppliedIds] = useState<Set<string>>(new Set());
-  const [btHistory, setBtHistory] = useState<BacktestRecord[]>(() => {
-    try { return loadFromStorage<BacktestRecord[]>(BT_HISTORY_KEY) || []; } catch { return []; }
-  });
-  const [showBtHistory, setShowBtHistory] = useState(false);
-  const [btProgress, setBtProgress] = useState({ phase: 0, current: 0, total: 0 });
-
-  const handleBacktest = useCallback(async () => {
-    if (data.length < 30) { alert('历史数据不足（至少 30 期）'); return; }
-    if (types.filter(t => t.enabled).length === 0) { alert('请至少启用一个预测类型'); return; }
-    setBtRunning(true); setBtError(''); setBtResults([]); setBtAppliedIds(new Set()); setBtProgress({ phase: 0, current: 0, total: 0 });
-    const enabledTypes = types.filter(t => t.enabled);
-    try {
-      const results: TypeBacktestResult[] = [];
-      for (let i = 0; i < enabledTypes.length; i++) {
-        const t = enabledTypes[i];
-        try {
-          const res = await runExhaustiveBacktest(data, t, algorithms, { lookback: btLookback, blindN: btBlindN },
-            (phase, current, total) => setBtProgress({ phase, current, total }),
-          );
-          results.push(res);
-          setBtResults([...results]);
-        } catch (err: any) { console.error(err); }
-      }
-      setBtResults(results);
-      // 每次回测自动保存记录（每类型一条，最多保留 MAX_BT_RECORDS 条）
-      const nowIso = new Date().toISOString();
-      const newRecs: BacktestRecord[] = results.map(r => ({
-        id: `${Date.now()}_${r.typeId}`,
-        timestamp: nowIso,
-        typeId: r.typeId,
-        typeName: r.typeName,
-        topN: r.topN,
-        lookback: r.lookback,
-        blindTotal: r.blindTotal,
-        candidateCount: r.candidateCount,
-        selectedCount: r.selectedCount,
-        searchHits: r.searchHits,
-        searchTotal: r.searchTotal,
-        bestHitRate: r.bestHitRate,
-        bestWeights: r.bestWeights,
-        blindHits: r.blindHits,
-      }));
-      setBtHistory(prev => {
-        const next = [...newRecs, ...prev].slice(0, MAX_BT_RECORDS);
-        saveToStorage(next, BT_HISTORY_KEY);
-        return next;
-      });
-    } catch (e: any) { setBtError(e?.message || '回测失败'); }
-    setBtRunning(false); setBtProgress({ phase: 0, current: 0, total: 0 });
-  }, [data, types, algorithms, btLookback, btBlindN]);
 
   // 整体替换：该类型仅保留回测胜出的算法及其权重
-  // 函数式更新（基于最新 state），支持「全部应用」在同一次事件中连续替换多个类型
   const applyWeightsToType = useCallback((typeId: string, bestWeights: { id: string; weight: number }[]) => {
     setTypes(prev => {
       const next = prev.map(t => t.id !== typeId ? t : {
@@ -564,27 +636,6 @@ export default function DynamicPrediction() {
     });
   }, []);
 
-  const applyBacktestWeights = useCallback((res: { typeId: string; bestWeights: { id: string; weight: number }[] }) => {
-    applyWeightsToType(res.typeId, res.bestWeights);
-    setBtAppliedIds(prev => new Set(prev).add(res.typeId));
-  }, [applyWeightsToType]);
-
-  const deleteBtRecord = useCallback((id: string) => {
-    setBtHistory(prev => {
-      const next = prev.filter(r => r.id !== id);
-      saveToStorage(next, BT_HISTORY_KEY);
-      return next;
-    });
-  }, []);
-
-  const clearBtHistory = useCallback(() => {
-    setBtHistory(() => { saveToStorage([], BT_HISTORY_KEY); return []; });
-  }, []);
-
-  const applyAllBacktestWeights = useCallback(() => {
-    btResults.forEach(res => applyBacktestWeights(res));
-  }, [btResults, applyBacktestWeights]);
-
   return (
     <div className="space-y-4">
       <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
@@ -597,17 +648,14 @@ export default function DynamicPrediction() {
             <p className="text-xs text-gray-400 mt-0.5">自由组建算法 → 自定义类型 → 多维度融合推荐</p>
           </div>
           <div className="flex items-center gap-2">
-            <button onClick={handlePushConfig} className="px-3 py-1.5 bg-green-600 text-white rounded-xl text-xs flex items-center gap-1.5 hover:bg-green-700 transition-colors" title="将当前全部已启用的预测类型（含自定义类型）推送并提交到自动发送脚本仓库">
+            <button onClick={handlePushConfig} className="px-3 py-1.5 bg-green-600 text-white rounded-xl text-xs flex items-center gap-1.5 hover:bg-green-700 transition-colors shadow-sm shadow-green-500/20" title="将当前全部已启用的预测类型（含自定义类型）推送并提交到自动发送脚本仓库">
               <SendHorizontal className="w-3.5 h-3.5" /> 一键推送
             </button>
             <button onClick={doAutoTune} className="px-3 py-1.5 border border-gray-200 rounded-xl text-xs flex items-center gap-1.5 hover:bg-gray-50 transition-colors" title="根据历史命中率自动调整各算法权重">
               <RefreshCw className="w-3.5 h-3.5" /> 自动调权
             </button>
-            <button onClick={() => setShowBacktest(true)} className="px-3 py-1.5 border border-gray-200 rounded-xl text-xs flex items-center gap-1.5 hover:bg-gray-50 transition-colors" title="各类型权重寻优 + 样本外盲测，结果可一键应用到对应模型">
-              <BarChart3 className="w-3.5 h-3.5" /> 回测
-            </button>
-            <button onClick={() => setShowBacktestV2(true)} className="px-3 py-1.5 border border-indigo-200 bg-indigo-50 rounded-xl text-xs flex items-center gap-1.5 hover:bg-indigo-100 transition-colors" title="V2.0 Walk-Forward 回测 + 基准对比 + 过拟合检测">
-              <BarChart3 className="w-3.5 h-3.5 text-indigo-600" /> <span className="text-indigo-700">V2 回测</span>
+            <button onClick={() => setShowBacktestV2(true)} className="px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-xl text-xs font-medium flex items-center gap-1.5 hover:from-indigo-700 hover:to-purple-700 transition-all shadow-md shadow-indigo-500/30" title="推荐使用 · Walk-Forward 滚动回测，直观展示大范围命中率，跑完可一键应用到算法权重">
+              <Sparkles className="w-3.5 h-3.5" /> 回测验证
             </button>
             <button onClick={() => setShowRecords(true)} className="px-3 py-1.5 border border-gray-200 rounded-xl text-xs flex items-center gap-1.5 hover:bg-gray-50 transition-colors">
               <History className="w-3.5 h-3.5" /> 记录 ({records.length})
@@ -637,6 +685,7 @@ export default function DynamicPrediction() {
               }}
               onAlgoWeight={(id, w) => persistTypes(types.map(t => t.id === type.id ? { ...t, selectedAlgorithms: t.selectedAlgorithms.map(sa => sa.id === id ? { ...sa, weight: w } : sa) } : t))}
               onToggleAutoWeight={() => persistTypes(types.map(t => t.id === type.id ? { ...t, autoWeight: !t.autoWeight } : t))}
+              onFuseMode={(m) => persistTypes(types.map(t => t.id === type.id ? { ...t, fusionMode: m } : t))}
               onDelete={() => persistTypes(types.filter(t => t.id !== type.id))}
               onEditRange={() => setEditingRange(type)}
             />
@@ -706,8 +755,14 @@ export default function DynamicPrediction() {
       </div>
 
       <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-4 flex items-center justify-between">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="text-sm text-gray-600">推荐号码数量:</label>
+          <div className="flex items-center gap-1">
+            {[1, 2, 3, 5, 10, 20, 30, 49].map(n => (
+              <button key={n} onClick={() => setFinalCount(n)}
+                className={`px-2 py-0.5 text-xs rounded-xl border transition-colors ${finalCount === n ? 'bg-indigo-100 border-indigo-300 text-indigo-700 font-medium' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}`}>{n}</button>
+            ))}
+          </div>
           <input type="number" min={1} max={49} value={finalCount}
             onChange={e => setFinalCount(Math.max(1, Math.min(49, parseInt(e.target.value) || 10)))}
             className="w-16 px-2 py-1 border border-gray-200 rounded-xl text-sm text-center" />
@@ -755,7 +810,13 @@ export default function DynamicPrediction() {
                 </div>
                 <div className="text-xs text-gray-400 mt-0.5">{result.date} · 融合 {result.typeResults.length} 种类型</div>
               </div>
-              <div className="text-xs text-gray-400 bg-gray-50 px-3 py-1.5 rounded-xl">推荐 {finalCount} 个号码</div>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setShowPrune(v => !v)}
+                  className={`text-xs px-3 py-1.5 rounded-xl border transition-colors flex items-center gap-1.5 ${showPrune ? 'bg-amber-50 border-amber-300 text-amber-700 font-medium' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}`}>
+                  <Sparkles className="w-3.5 h-3.5" /> 主码/辅码分层
+                </button>
+                <div className="text-xs text-gray-400 bg-gray-50 px-3 py-1.5 rounded-xl">推荐 {finalCount} 个号码</div>
+              </div>
             </div>
             <div className="flex flex-wrap gap-2">
               {result.finalNumbers.slice(0, finalCount).map((pred, i) => (
@@ -765,6 +826,49 @@ export default function DynamicPrediction() {
                 </div>
               ))}
             </div>
+            {showPrune && (
+              <div className="mt-4 border-t border-dashed border-amber-200 pt-4">
+                <div className="flex items-baseline justify-between mb-2 flex-wrap gap-1">
+                  <span className="text-sm font-semibold text-amber-700 flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-amber-500" /> 主码 / 辅码分层
+                  </span>
+                  {slotTiers.enabled ? (
+                    <span className="text-[11px] text-gray-400">
+                      {slotTiers.reason} · 主码覆盖 {(slotTiers.coveragePrimary * 100).toFixed(1)}% · 辅码覆盖 {(slotTiers.coverageSecondary * 100).toFixed(1)}%
+                      （历史命中 {slotTiers.totalHits} 次 / 样本 {slotTiers.drawn} 期）
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-gray-400">{slotTiers.reason}</span>
+                  )}
+                </div>
+                {slotTiers.enabled ? (
+                  <div className="space-y-3">
+                    <div>
+                      <div className="text-xs text-amber-600 font-medium mb-1.5">主码（{tierNumbers.primary.length}）</div>
+                      <div className="flex flex-wrap gap-2">
+                        {tierNumbers.primary.map(pred => (
+                          <div key={pred.number} className="rounded-full ring-2 ring-amber-400 ring-offset-1">
+                            <NumberBall number={pred.number} size="sm" />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-gray-500 font-medium mb-1.5">辅码（{tierNumbers.secondary.length}）</div>
+                      <div className="flex flex-wrap gap-2">
+                        {tierNumbers.secondary.map(pred => (
+                          <NumberBall key={pred.number} number={pred.number} size="sm" />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-xs text-gray-400 bg-gray-50 rounded-xl px-3 py-2">
+                    当前不满足分层条件（需已开奖样本 ≥ {TIER_MIN_DRAWN} 期、基础码数 ≥ {TIER_PRIMARY + TIER_SECONDARY}），仍按完整 {finalCount} 码推荐。
+                  </div>
+                )}
+              </div>
+            )}
             <details className="mt-4">
               <summary className="text-xs text-gray-400 cursor-pointer hover:text-gray-600 select-none">展开完整概率排名</summary>
               <div className="grid grid-cols-5 sm:grid-cols-7 md:grid-cols-10 gap-1 mt-3">
@@ -829,265 +933,120 @@ export default function DynamicPrediction() {
               <div className="p-10 text-center text-gray-400 text-sm">暂无预测记录</div>
             ) : (
               <div className="divide-y divide-gray-100">
-                {displayRecords.map(r => (
-                  <div key={r.id} className="p-4 hover:bg-gray-50 transition-colors">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-sm">
-                        <Clock className="w-4 h-4 text-gray-400" />
-                        <span className="font-semibold text-gray-800">第{r.issue.slice(-3)}期</span>
-                        <span className="text-gray-400">{r.date}</span>
-                        <span className="text-xs text-gray-300">{new Date(r.timestamp).toLocaleTimeString()}</span>
+                {displayRecords.map(r => {
+                  const draw = data.find(d => d.issue === r.issue);
+                  const finalNums = (r.finalNumbers || []).map(p => p.number);
+                  const hitSpecial = draw && finalNums.includes(draw.special);
+                  const hitCount = draw
+                    ? finalNums.filter(n => {
+                        const all = [...(draw.normals || []), draw.special];
+                        return all.includes(n);
+                      }).length
+                    : 0;
+                  return (
+                    <div key={r.id} className="p-4 hover:bg-gray-50 transition-colors">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div className="flex items-center gap-2 text-sm flex-wrap">
+                          <Clock className="w-4 h-4 text-gray-400" />
+                          <span className="font-semibold text-gray-800">第{r.issue.slice(-3)}期</span>
+                          <span className="text-gray-400">{r.date}</span>
+                          <span className="text-xs text-gray-300">{new Date(r.timestamp).toLocaleTimeString()}</span>
+                          {draw ? (
+                            <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full ml-1 ${
+                              hitSpecial
+                                ? 'bg-green-100 text-green-700 border border-green-200'
+                                : 'bg-rose-50 text-rose-600 border border-rose-200'
+                            }`}>
+                              {hitSpecial ? (
+                                <>✓ 特码命中（开 {String(draw.special).padStart(2, '0')}）</>
+                              ) : (
+                                <>✗ 特码未中（开 {String(draw.special).padStart(2, '0')}）</>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center text-[11px] text-gray-400 px-2 py-0.5 bg-gray-100 rounded-full ml-1">
+                              待开奖
+                            </span>
+                          )}
+                          {draw && hitCount > 0 && !hitSpecial && (
+                            <span className="inline-flex items-center text-[11px] text-amber-600 px-2 py-0.5 bg-amber-50 border border-amber-200 rounded-full">
+                              平码碰中 {hitCount} 个
+                            </span>
+                          )}
+                        </div>
+                        <button onClick={() => deleteRecord(r.id)} className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                      <button onClick={() => deleteRecord(r.id)} className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors">
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 mt-2">
-                      {r.finalNumbers.map(p => <NumberBall key={p.number} number={p.number} size="xs" />)}
-                    </div>
-                    <div className="text-xs text-gray-400 mt-2 flex flex-wrap gap-x-3 gap-y-1">
-                      {r.typeResults.map(tr => {
-                        const v = getTypeVerdict(tr, r);
+                      {(() => {
+                        const ball = (num: number) => {
+                          const isHit = draw && (num === draw.special || (draw.normals || []).includes(num));
+                          const isSpecial = draw && num === draw.special;
+                          return (
+                            <div key={num} className="relative group">
+                              <div className={`transition-transform ${isSpecial ? 'scale-110' : ''}`}>
+                                <NumberBall number={num} size="xs" />
+                              </div>
+                              {isSpecial ? (
+                                <span className="absolute -top-1.5 -right-1.5 bg-green-500 text-white text-[9px] w-4 h-4 rounded-full flex items-center justify-center font-bold shadow-sm border-2 border-white">✓</span>
+                              ) : isHit ? (
+                                <span className="absolute -top-1.5 -right-1.5 bg-amber-500 text-white text-[9px] w-4 h-4 rounded-full flex items-center justify-center font-bold shadow-sm border-2 border-white">●</span>
+                              ) : null}
+                            </div>
+                          );
+                        };
                         return (
-                          <span key={tr.typeId || tr.typeName} className="bg-gray-100 px-2 py-0.5 rounded-lg">
-                            {tr.typeName}: {tr.categories.map(c => c.category).join('/')}
-                            {v ? (
-                              v.hit
-                                ? <span className="text-green-600 font-bold ml-1">✓ 命中</span>
-                                : <span className="text-red-500 ml-1">✗（实际 {v.actual}）</span>
-                            ) : (
-                              <span className="text-gray-300 ml-1">待开奖</span>
+                          <div className="mt-2 space-y-2">
+                            {r.slotTiers?.enabled && (
+                              <>
+                                <div>
+                                  <div className="text-[11px] text-amber-600 font-medium mb-1">主码（{r.slotTiers.primary.length}）</div>
+                                  <div className="flex flex-wrap items-center gap-1.5">{r.slotTiers.primary.map(ball)}</div>
+                                </div>
+                                <div>
+                                  <div className="text-[11px] text-gray-500 font-medium mb-1">辅码（{r.slotTiers.secondary.length}）</div>
+                                  <div className="flex flex-wrap items-center gap-1.5">{r.slotTiers.secondary.map(ball)}</div>
+                                </div>
+                                <div className="text-[11px] text-gray-400">
+                                  主码覆盖 {(r.slotTiers.coveragePrimary * 100).toFixed(0)}% · 辅码覆盖 {(r.slotTiers.coverageSecondary * 100).toFixed(0)}% · 样本 {r.slotTiers.drawn} 期
+                                  {r.slotTiers.removedSlots.length > 0 && <> · 剔冷槽 {r.slotTiers.removedSlots.length} 个</>}
+                                </div>
+                              </>
                             )}
-                          </span>
+                            <div>
+                              <div className="text-[11px] text-gray-400 font-medium mb-1">原推荐码（{r.finalNumbers?.length || 0}）</div>
+                              <div className="flex flex-wrap items-center gap-1.5">{(r.finalNumbers || []).map(p => ball(p.number))}</div>
+                            </div>
+                          </div>
                         );
-                      })}
+                      })()}
+                      <div className="text-xs text-gray-400 mt-2 flex flex-wrap gap-x-3 gap-y-1">
+                        {r.typeResults.map(tr => {
+                          const v = getTypeVerdict(tr, r);
+                          return (
+                            <span key={tr.typeId || tr.typeName} className="bg-gray-100 px-2 py-0.5 rounded-lg">
+                              {tr.typeName}: {tr.categories.map(c => c.category).join('/')}
+                              {v ? (
+                                v.hit
+                                  ? <span className="text-green-600 font-bold ml-1">✓ 命中</span>
+                                  : <span className="text-red-500 ml-1">✗（实际 {v.actual}）</span>
+                              ) : (
+                                <span className="text-gray-300 ml-1">待开奖</span>
+                              )}
+                            </span>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {showBacktest && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center pt-10 bg-black/40" onClick={() => setShowBacktest(false)}>
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl mx-4 max-h-[85vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between p-5 border-b border-gray-100 sticky top-0 bg-white z-10">
-              <h3 className="font-bold text-gray-800 flex items-center gap-2">
-                <BarChart3 className="w-5 h-5 text-indigo-500" />
-                预测回测
-                <span className="text-xs text-gray-400 font-normal">（样本内权重寻优 + 样本外盲测）</span>
-              </h3>
-              <button onClick={() => setShowBacktest(false)} className="p-1.5 text-gray-400 hover:bg-gray-100 rounded-xl"><X className="w-4 h-4" /></button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <div className="flex flex-wrap items-end gap-3">
-                <div>
-                  <label className="text-xs text-gray-500 font-medium block mb-1">寻优窗口（期）</label>
-                  <input type="number" min={5} max={200} value={btLookback}
-                    onChange={e => setBtLookback(Math.max(5, Math.min(200, parseInt(e.target.value) || 20)))}
-                    className="w-24 px-2 py-1.5 border border-gray-200 rounded-xl text-sm text-center" />
-                </div>
-                <div>
-                  <label className="text-xs text-gray-500 font-medium block mb-1">盲测期数（样本外）</label>
-                  <input type="number" min={0} max={100} value={btBlindN}
-                    onChange={e => setBtBlindN(Math.max(0, Math.min(100, parseInt(e.target.value) || 0)))}
-                    className="w-24 px-2 py-1.5 border border-gray-200 rounded-xl text-sm text-center" />
-                </div>
-                <button onClick={handleBacktest} disabled={btRunning}
-                  className="px-5 py-2 bg-indigo-600 text-white rounded-xl text-sm font-medium hover:bg-indigo-700 disabled:opacity-50">
-                  {btRunning ? '回测中...' : '开始回测'}
-                </button>
-                <button onClick={() => setShowBtHistory(v => !v)}
-                  className="px-3 py-2 border border-gray-200 rounded-xl text-xs flex items-center gap-1.5 hover:bg-gray-50 transition-colors">
-                  <History className="w-3.5 h-3.5" /> 记录 ({btHistory.length})
-                </button>
-              </div>
-              <p className="text-xs text-gray-400 leading-relaxed">
-                对每个已启用类型：以统一模型库的全部已启用算法为候选（与该类型当前勾选无关）——先逐个评估，再贪心逐步纳入（样本内 Top{`{N}`} 命中率提升才加入），最后对入选子集做权重精调，并在盲测区逐期验证。                应用后该类型将<b>仅保留胜出的算法及其权重</b>。
-              </p>
-
-              {showBtHistory && (
-                <div className="border border-gray-100 rounded-2xl p-4">
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="text-sm font-semibold text-gray-700 flex items-center gap-1.5">
-                      <History className="w-4 h-4 text-gray-400" />
-                      回测记录（{btHistory.length}）
-                      <span className="text-xs text-gray-400 font-normal">最多保留 {MAX_BT_RECORDS} 条</span>
-                    </h4>
-                    {btHistory.length > 0 && (
-                      <button onClick={clearBtHistory} className="text-xs text-red-500 hover:text-red-700 px-2 py-1 border border-red-200 rounded-xl hover:bg-red-50">清空全部</button>
-                    )}
-                  </div>
-                  {btHistory.length === 0 ? (
-                    <div className="py-6 text-center text-xs text-gray-400">暂无回测记录</div>
-                  ) : (
-                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                      {btHistory.map(rec => {
-                        const applied = btAppliedIds.has(rec.typeId);
-                        return (
-                          <div key={rec.id} className={`border rounded-xl p-3 ${applied ? 'border-green-200 bg-green-50/40' : 'border-gray-100'}`}>
-                            <div className="flex items-center justify-between flex-wrap gap-2">
-                              <div className="flex items-center gap-2 flex-wrap text-xs">
-                                <span className="font-medium text-gray-800">{rec.typeName}</span>
-                                <span className="bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded-lg">Top{rec.topN}</span>
-                                <span className="bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded-lg">入选 {rec.selectedCount}/{rec.candidateCount}</span>
-                                <span className="text-gray-500">样本内 {rec.searchHits}/{rec.searchTotal}（{(rec.bestHitRate * 100).toFixed(0)}%）</span>
-                                <span className="text-gray-500">盲测 {rec.blindTotal > 0 ? `${rec.blindHits}/${rec.blindTotal}` : '--'}</span>
-                                <span className="text-gray-300">窗口{rec.lookback}期 · {new Date(rec.timestamp).toLocaleString()}</span>
-                              </div>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button onClick={() => applyWeightsToType(rec.typeId, rec.bestWeights)}
-                                  title="该类型将仅保留此记录中的胜出算法及权重"
-                                  className="px-2 py-1 bg-green-600 text-white rounded-xl text-xs hover:bg-green-700 transition-colors">
-                                  应用到该类型
-                                </button>
-                                <button onClick={() => deleteBtRecord(rec.id)} className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors">
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap gap-1 mt-2">
-                              {rec.bestWeights.filter(w => w.weight > 0).sort((a, b) => b.weight - a.weight).map(w => (
-                                <span key={w.id} className="text-[11px] bg-gray-50 border border-gray-200 px-1.5 py-0.5 rounded-lg text-gray-600 whitespace-nowrap">
-                                  {ALGO_NAMES[w.id] || w.id} {(w.weight * 100).toFixed(0)}%
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {btError && <div className="text-sm text-red-500">{btError}</div>}
-
-              {btResults.length > 0 && !btRunning && (
-                <div className="flex justify-end">
-                  <button onClick={applyAllBacktestWeights} className="px-4 py-1.5 bg-green-600 text-white rounded-xl text-xs hover:bg-green-700 flex items-center gap-1.5">
-                    <SendHorizontal className="w-3.5 h-3.5" /> 全部应用到对应模型
-                  </button>
-                </div>
-              )}
-
-              {btRunning && (
-                <div className="py-6 text-center">
-                  <div className="text-sm text-gray-500 mb-3">
-                    {btProgress.phase === 0 && '正在初始化…'}
-                    {btProgress.phase === 1 && `正在预计算 ${btProgress.total} 期模型分数…`}
-                    {btProgress.phase === 2 && `正在穷举全部 ${btProgress.total} 种模型组合（N+N）…`}
-                    {btProgress.phase === 3 && '正在权重精调与盲测…'}
-                  </div>
-                  {btProgress.total > 0 && (
-                    <div className="w-full max-w-md mx-auto h-2.5 bg-gray-100 rounded-full overflow-hidden">
-                      <div className="h-full bg-indigo-500 rounded-full transition-all duration-150"
-                        style={{ width: `${Math.min(100, btProgress.total > 0 ? (btProgress.current / btProgress.total) * 100 : 0)}%` }} />
-                    </div>
-                  )}
-                  {btProgress.total > 0 && (
-                    <div className="text-xs text-gray-400 mt-2">{Math.min(btProgress.current, btProgress.total).toLocaleString()} / {btProgress.total.toLocaleString()}</div>
-                  )}
-                </div>
-              )}
-
-              {!btRunning && btResults.map(res => {
-                const applied = btAppliedIds.has(res.typeId);
-                return (
-                  <div key={res.typeId} className={`border rounded-2xl p-4 ${applied ? 'border-green-200 bg-green-50/40' : 'border-gray-100'}`}>
-                    <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold text-gray-800 text-sm">{res.typeName}</span>
-                        <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-0.5 rounded-lg">Top{res.topN}</span>
-                        <span className="text-xs bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-lg">入选 {res.selectedCount}/{res.candidateCount} 算法</span>
-                        <span className="text-xs text-gray-400">穷举 2^{res.candidateCount}-1 组合 · 寻优 {res.searchTotal} 期</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {applied && <span className="text-xs text-green-600 font-medium">✓ 已应用</span>}
-                        <button onClick={() => applyBacktestWeights(res)}
-                          className={`px-3 py-1.5 rounded-xl text-xs flex items-center gap-1.5 transition-colors ${applied ? 'bg-green-100 text-green-700 hover:bg-green-200' : 'bg-green-600 text-white hover:bg-green-700'}`}>
-                          <SendHorizontal className="w-3.5 h-3.5" /> 应用到该类型
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-3">
-                      <div className="bg-gray-50 rounded-xl p-2.5">
-                        <div className="text-xs text-gray-400 mb-0.5">样本内 TopN 命中</div>
-                        <div className="text-base font-bold text-gray-800">
-                          {res.searchHits}/{res.searchTotal}
-                          <span className="text-xs font-medium text-gray-500 ml-1">({(res.bestHitRate * 100).toFixed(0)}%)</span>
-                        </div>
-                      </div>
-                      <div className="bg-gray-50 rounded-xl p-2.5">
-                        <div className="text-xs text-gray-400 mb-0.5">盲测命中（样本外）</div>
-                        <div className={`text-base font-bold ${res.blindTotal > 0 && res.blindHits / res.blindTotal >= res.bestHitRate ? 'text-green-600' : res.blindTotal > 0 ? 'text-amber-600' : 'text-gray-400'}`}>
-                          {res.blindTotal > 0 ? `${res.blindHits}/${res.blindTotal}` : '--'}
-                          {res.blindTotal > 0 && <span className="text-xs font-medium text-gray-500 ml-1">({((res.blindHits / res.blindTotal) * 100).toFixed(0)}%)</span>}
-                        </div>
-                      </div>
-                      <div className="bg-gray-50 rounded-xl p-2.5 col-span-2 sm:col-span-1">
-                        <div className="text-xs text-gray-400 mb-1">胜出模型与权重（应用后仅保留这些）</div>
-                        <div className="flex flex-wrap gap-1">
-                          {res.bestWeights.filter(w => w.weight > 0).sort((a, b) => b.weight - a.weight).map(w => (
-                            <span key={w.id} className="text-[11px] bg-white border border-gray-200 px-1.5 py-0.5 rounded-lg whitespace-nowrap">
-                              {ALGO_NAMES[w.id] || w.id} {(w.weight * 100).toFixed(0)}%
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    {res.individualScores.length > 0 && (
-                      <details className="mb-1">
-                        <summary className="text-xs text-gray-400 cursor-pointer hover:text-gray-600 select-none">候选模型单独命中（{res.individualScores.length} 个，样本内 Top{res.topN}）</summary>
-                        <div className="mt-2 flex flex-wrap gap-1">
-                          {[...res.individualScores].sort((a, b) => b.hits - a.hits).map(s => {
-                            const inWin = res.bestWeights.some(w => w.id === s.algoId && w.weight > 0);
-                            return (
-                              <span key={s.algoId}
-                                className={`text-[11px] px-1.5 py-0.5 rounded-lg border whitespace-nowrap ${inWin ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-medium' : 'bg-gray-50 border-gray-200 text-gray-500'}`}>
-                                {ALGO_NAMES[s.algoId] || s.algoId} {s.hits}/{res.searchTotal}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </details>
-                    )}
-
-                    {res.blindTotal > 0 && (
-                      <details>
-                        <summary className="text-xs text-gray-400 cursor-pointer hover:text-gray-600 select-none">盲测明细（{res.blindTotal} 期，最新在后）</summary>
-                        <div className="mt-2 space-y-1 max-h-48 overflow-y-auto">
-                          {[...res.blindDetails].reverse().map((d, i) => (
-                            <div key={i} className="flex items-center gap-2 text-xs px-2 py-1 rounded-lg bg-gray-50">
-                              <span className="text-gray-500 shrink-0">第{d.issue}期</span>
-                              <span className="font-mono text-gray-600 truncate flex-1">{d.predicted.join(' ')}</span>
-                              <span className="text-gray-400 shrink-0">实际 {d.actual}</span>
-                              {d.hit
-                                ? <span className="text-green-600 font-bold shrink-0">✓</span>
-                                : <span className="text-red-400 shrink-0">✗</span>}
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                    )}
-                  </div>
-                );
-              })}
-
-              {!btRunning && btResults.length === 0 && !btError && (
-                <div className="py-8 text-center text-sm text-gray-400">设置参数后点击「开始回测」</div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      <BacktestV2Panel open={showBacktestV2} onClose={() => setShowBacktestV2(false)} types={types} />
+      <BacktestV2Panel open={showBacktestV2} onClose={() => setShowBacktestV2(false)} types={types} onApplyWeights={applyWeightsToType} />
     </div>
   );
 }

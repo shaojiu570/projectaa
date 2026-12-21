@@ -37,6 +37,8 @@ export default function Config() {
     setEditZodiac(Object.fromEntries(Object.entries(zodiacNumbers).map(([k, v]) => [k, v.join(',')])));
     setEditColor(Object.fromEntries(Object.entries(colorNumbers).map(([k, v]) => [k, v.join(',')])));
     setEditElement(Object.fromEntries(Object.entries(elementNumbers).map(([k, v]) => [k, v.join(',')])));
+    // 仅在挂载时初始化一次（后续映射变更不应重置编辑态）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const fetchSystemConfig = async () => {

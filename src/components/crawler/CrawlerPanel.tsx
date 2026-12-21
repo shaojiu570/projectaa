@@ -80,6 +80,8 @@ export default function CrawlerPanel({ onFlash }: CrawlerPanelProps) {
     }
 
     return () => clearTimeout(timer);
+    // 轮询仅随 activeTaskId 变化而启停
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTaskId]);
 
   const startCrawl = async () => {
@@ -137,7 +139,7 @@ export default function CrawlerPanel({ onFlash }: CrawlerPanelProps) {
               html = await response.text();
               if (html && html.length > 1000) { usedSource = source.name; break; }
             }
-          } catch (e) { /* skip */ }
+          } catch { /* skip */ }
         }
         if (html) break;
       }
@@ -249,7 +251,7 @@ export default function CrawlerPanel({ onFlash }: CrawlerPanelProps) {
       } else {
         onFlash('导出失败');
       }
-    } catch (error) {
+    } catch {
       onFlash('导出失败');
     }
   };
@@ -273,7 +275,7 @@ export default function CrawlerPanel({ onFlash }: CrawlerPanelProps) {
             }));
             setData(convertedData);
             onFlash(`成功导入 ${convertedData.length} 期记录`);
-          } catch (error) {
+          } catch {
             onFlash('导入失败，文件格式错误');
           }
         };

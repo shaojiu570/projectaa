@@ -155,7 +155,7 @@ export async function syncFromBackend(): Promise<DrawRecord[]> {
     if (result.success && Array.isArray(result.data)) {
       const backendData: LotteryRecord[] = result.data;
       const convertedData: DrawRecord[] = backendData.map(record => {
-        let issue = record.Issue || `${record.Year}${String(record.Date).slice(5, 7).replace('-', '')}${String(record.Date).slice(8, 10)}`;
+        const issue = record.Issue || `${record.Year}${String(record.Date).slice(5, 7).replace('-', '')}${String(record.Date).slice(8, 10)}`;
         return {
           issue, date: record.Date,
           normals: [record.Num1, record.Num2, record.Num3, record.Num4, record.Num5, record.Num6],

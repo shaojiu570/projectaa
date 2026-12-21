@@ -17,8 +17,8 @@ export function ModelLibraryProvider({ children }: { children: ReactNode }) {
     try {
       const saved = localStorage.getItem('lottery_model_library');
       if (saved) return JSON.parse(saved);
-      return PREDEFINED_ALGOS.map(a => ({ ...a, weight: 1 }));
-    } catch { return PREDEFINED_ALGOS.map(a => ({ ...a, weight: 1 })); }
+      return PREDEFINED_ALGOS.map(a => ({ ...a }));
+    } catch { return PREDEFINED_ALGOS.map(a => ({ ...a })); }
   });
 
   const persist = (u: AlgorithmConfig[]) => {
@@ -43,14 +43,14 @@ export function ModelLibraryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resetAlgorithms = useCallback(() => {
-    const defs = PREDEFINED_ALGOS.map(a => ({ ...a, weight: 1 }));
+    const defs = PREDEFINED_ALGOS.map(a => ({ ...a }));
     localStorage.setItem('lottery_model_library', JSON.stringify(defs));
     setAlgorithms(defs);
   }, []);
 
   const value = useMemo(() => ({
     algorithms, setAlgorithms: persist, toggleAlgo, setAlgoWeight, resetAlgorithms,
-  }), [algorithms]);
+  }), [algorithms, toggleAlgo, setAlgoWeight, resetAlgorithms]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

@@ -122,7 +122,7 @@ export async function runExhaustiveBacktest(
   data: DrawRecord[],
   type: PredictionTypeConfig,
   globalAlgos: AlgorithmConfig[],
-  options?: { lookback?: number; blindN?: number },
+  options?: { lookback?: number; blindN?: number; topN?: number },
   onProgress?: (phase: number, current: number, total: number) => void,
 ): Promise<TypeBacktestResult> {
   if (data.length < 15) throw new Error('历史数据不足（至少 15 期）');
@@ -131,7 +131,7 @@ export async function runExhaustiveBacktest(
 
   const cats = type.categories;
   const getCat = getTypeMapper(type);
-  const topN = computeTopN(type);
+  const topN = Math.max(1, Math.min(options?.topN ?? computeTopN(type), cats.length));
 
   const candidates = globalAlgos.filter(ga => ga.enabled && ALGO_FACTORIES[ga.id]);
   if (candidates.length === 0) throw new Error('统一模型库中没有已启用的算法');

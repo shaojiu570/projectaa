@@ -36,6 +36,18 @@ import { validateBacktestConfig } from './leakage';
 
 export interface WalkForwardBacktestOptions {
   onProgress?: (phase: number, current: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * 让同步重循环有机会让出主线程，避免卡死
+ */
+function yieldIfNeeded(lastYieldAt: number, minInterval = 60): Promise<number> {
+  const now = Date.now();
+  if (now - lastYieldAt >= minInterval) {
+    return new Promise<number>(resolve => setTimeout(() => resolve(Date.now()), 0));
+  }
+  return Promise.resolve(lastYieldAt);
 }
 
 /**
@@ -48,7 +60,13 @@ export async function runWalkForwardBacktest(
   config: BacktestConfig,
   options?: WalkForwardBacktestOptions,
 ): Promise<BacktestResultV2> {
-  const { onProgress } = options || {};
+  const { onProgress, signal } = options || {};
+
+  const checkAbort = () => {
+    if (signal?.aborted) {
+      throw new Error('回测已被用户取消');
+    }
+  };
 
   // 1. 数据验证
   onProgress?.(0, 0, 1);
@@ -72,8 +90,14 @@ export async function runWalkForwardBacktest(
   const walkForwardResults: WalkForwardResult[] = [];
   let finalModelIndices: number[] = [];
   let sparseWeights: number[] = [];
+  // OOS 汇总（合并所有窗口测试样本，用于 Wilson 置信区间 / 样本量标注）
+  const oosHitsByK: Record<number, number> = {};
+  config.topKValues.forEach(k => { oosHitsByK[k] = 0; });
+  let oosSamples = 0;
 
   for (let w = 0; w < windows.length; w++) {
+    checkAbort();
+    let yieldAt = Date.now();
     const window = windows[w];
     
     // 获取各区间数据
@@ -122,6 +146,8 @@ export async function runWalkForwardBacktest(
       );
 
       modelScores.push(metrics);
+      yieldAt = await yieldIfNeeded(yieldAt);
+      checkAbort();
     }
 
     // 7. 计算模型相关性
@@ -142,15 +168,17 @@ export async function runWalkForwardBacktest(
         preds.push(categories.map(c => probs[c] || 0));
       }
       modelPredictions[algoId] = preds;
+      yieldAt = await yieldIfNeeded(yieldAt);
     }
 
     const correlationMatrix = computeCorrelationMatrix(modelPredictions, algoIds, categories);
 
     // 8. 子集搜索
     onProgress?.(2, w, windows.length);
-    
+    checkAbort();
+
     let subsetResults: SubsetResult[];
-    if (algoIds.length <= 10) {
+    if (algoIds.length <= 7) {
       subsetResults = exhaustiveSubsetSearch(
         modelScores,
         correlationMatrix.matrix,
@@ -158,11 +186,13 @@ export async function runWalkForwardBacktest(
         config.maxModels,
       );
     } else {
+      // 算法多时用剪枝+缩小beam，避免长时间卡死
       subsetResults = prunedSubsetSearch(
         modelScores,
         correlationMatrix.matrix,
         config.metrics,
         config.maxModels || 8,
+        50,
       );
     }
 
@@ -252,6 +282,16 @@ export async function runWalkForwardBacktest(
       config.metrics,
     );
 
+    // 合并 OOS 命中数（TopN 范围命中）
+    config.topKValues.forEach(k => {
+      let kHits = 0;
+      for (let i = 0; i < testActuals.length; i++) {
+        if (testPredictions[i].slice(0, k).includes(testActuals[i])) kHits++;
+      }
+      oosHitsByK[k] = (oosHitsByK[k] || 0) + kHits;
+    });
+    oosSamples += testActuals.length;
+
     // 保存窗口结果
     walkForwardResults.push({
       windowId: window.windowId,
@@ -265,6 +305,7 @@ export async function runWalkForwardBacktest(
       testMetrics,
       subsetsEvaluated: subsetResults.length,
       bestSubsetScore: bestSubset.compositeScore,
+      testSampleCount: testActuals.length,
     });
   }
 
@@ -319,6 +360,8 @@ export async function runWalkForwardBacktest(
     metrics: overallMetrics,
     overfit,
     stability,
+    oosSamples,
+    oosHitsByK,
     randomSeed: config.randomSeed,
     createdAt: new Date().toISOString(),
     engineVersion: '2.0.0',
@@ -370,6 +413,19 @@ function aggregateMetrics(windowMetrics: MetricsResult[]): MetricsResult {
  * 默认的回测配置
  */
 export function getDefaultBacktestConfig(typeId: string): BacktestConfig {
+  const isNumberType = typeId === 'number';
+  const totalTail = 10, totalZodiac = 12, totalHead = 5, totalElement = 5;
+  const baseTK = (total: number) => {
+    const s = new Set<number>();
+    [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7].forEach(r => {
+      const v = Math.max(1, Math.round(total * r));
+      if (v < total) s.add(v);
+    });
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].forEach(v => { if (v < total) s.add(v); });
+    return Array.from(s).sort((a, b) => a - b);
+  };
+  const numberTK: number[] = [];
+  for (let i = 1; i <= 40; i += 1) numberTK.push(i);
   return {
     typeId,
     trainSize: 200,
@@ -378,7 +434,17 @@ export function getDefaultBacktestConfig(typeId: string): BacktestConfig {
     purgeGap: 5,
     stepSize: 30,
     candidateWindows: [30, 50, 80, 120, 200],
-    topKValues: [1, 3, 5, 10],
+    topKValues: isNumberType
+      ? numberTK.filter(n => [1, 3, 5, 8, 10, 12, 15, 18, 20, 22, 25, 28, 30, 35, 40].includes(n))
+      : typeId === 'tail'
+        ? baseTK(totalTail)
+        : typeId === 'zodiac'
+          ? baseTK(totalZodiac)
+          : typeId === 'head'
+            ? baseTK(totalHead)
+            : typeId === 'element'
+              ? baseTK(totalElement)
+              : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     maxModels: 8,
     subsetSearch: 'exhaustive',
     weightOptimization: 'hybrid',

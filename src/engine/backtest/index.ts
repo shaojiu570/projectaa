@@ -12,3 +12,4 @@ export * from './stability';
 export * from './subsetSearch';
 export * from './weightOptimizer';
 export * from './walkForward';
+export * from './confidence';

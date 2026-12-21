@@ -1,0 +1,50 @@
+name: 前后端一致性自检
+
+on:
+  push:
+    paths:
+      - 'src/models/dynamic/**'
+      - 'src/engine/weight/**'
+      - 'src/components/DynamicPrediction.tsx'
+      - 'scripts/predictor/**'
+      - 'package.json'
+      - '.github/workflows/consistency.yml'
+  pull_request:
+    paths:
+      - 'src/models/dynamic/**'
+      - 'src/engine/weight/**'
+      - 'src/components/DynamicPrediction.tsx'
+      - 'scripts/predictor/**'
+  workflow_dispatch:
+
+jobs:
+  consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查（前端）
+        run: npm run typecheck
+
+      - name: 代码规范（ESLint）
+        run: npm run lint
+
+      - name: 单元测试（Vitest）
+        run: npm run test
+
+      - name: 前后端一致性自检
+        run: npm run consistency
+
+      - name: 前端构建校验
+        run: npm run build:frontend
+
+      - name: 预测脚本语法检查
+        run: |
+          for f in scripts/predictor/*.cjs; do node --check "$f"; done

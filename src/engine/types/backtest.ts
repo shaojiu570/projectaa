@@ -56,6 +56,8 @@ export interface WalkForwardResult {
   testMetrics: MetricsResult;
   subsetsEvaluated: number;
   bestSubsetScore: number;
+  /** 该窗口测试集样本数（OOS 体量） */
+  testSampleCount: number;
 }
 
 export interface MetricsResult {
@@ -125,6 +127,10 @@ export interface BacktestResultV2 {
   metrics: MetricsResult;
   overfit: OverfitMetrics;
   stability: StabilityMetrics;
+  /** 全部 OOS 测试样本总数（各窗口测试集之和） */
+  oosSamples: number;
+  /** 每个 TopN 的合并 OOS 命中数（跨窗口累加，用于 Wilson 置信区间） */
+  oosHitsByK: Record<number, number>;
   randomSeed: number;
   createdAt: string;
   engineVersion: string;
